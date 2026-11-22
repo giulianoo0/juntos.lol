@@ -32,6 +32,7 @@ pub struct Control {
     started: Instant,
     reenrolls: std::sync::atomic::AtomicU32,
     egress_mark: parking_lot::Mutex<(u64, Instant)>,
+    sig_domain: std::sync::atomic::AtomicBool,
 }
 
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -43,6 +44,7 @@ const SESSION_HEALTHY: Duration = Duration::from_secs(60);
 const REENROLL_BUDGET: u32 = 3;
 
 const UNKNOWN_WORKER: &str = "unknown_worker";
+const CAPS: &[&str] = &["sigdomain"];
 
 /// A hello the server turned away, carrying the reason verbatim so the
 /// reconnect loop can tell a stale identity from a passing refusal.
@@ -104,6 +106,7 @@ impl Control {
             started: Instant::now(),
             reenrolls: std::sync::atomic::AtomicU32::new(0),
             egress_mark: parking_lot::Mutex::new((0, Instant::now())),
+            sig_domain: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -113,6 +116,8 @@ impl Control {
         let pubkey = id.pubkey_b64()?;
         let public_base = self.cfg.public_base();
         let message = format!("hello|{}|{}|{}|{}", id.worker_id, pubkey, public_base, ts);
+        let nonce: String = rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect();
+        let message2 = format!("hello2|{}|{}|{}|{}|{}|{}", id.worker_id, pubkey, public_base, ts, nonce, CAPS.join(","));
         let mut hello = json!({
             "type": "hello",
             "workerId": id.worker_id,
@@ -122,6 +127,9 @@ impl Control {
             "relayed": self.cfg.relayed,
             "ts": ts,
             "sig": id.sign(message.as_bytes())?,
+            "nonce": nonce,
+            "caps": CAPS,
+            "sig2": id.sign(message2.as_bytes())?,
         });
         if id.worker_id.is_empty() {
             let token = self.cfg.enrollment_token.clone().context("not enrolled and no SS_WORKER_ENROLLMENT_TOKEN")?;
@@ -176,6 +184,7 @@ impl Control {
         let server_pubkey = msg["serverPubkey"].as_str().context("welcome without serverPubkey")?;
         let key = identity::parse_pubkey(server_pubkey)?;
         let mut id = self.identity.lock();
+        self.sig_domain.store(msg["sigDomain"].as_bool().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
         let changed = id.worker_id != worker_id || id.server_pubkey.as_deref() != Some(server_pubkey);
         id.worker_id = worker_id.to_string();
         id.server_pubkey = Some(server_pubkey.to_string());
@@ -257,7 +266,8 @@ impl Control {
         let key = self.app.server_key.read();
         let Some(key) = key.as_ref() else { return };
         let worker_id = self.app.worker_id.read().clone();
-        let job = match envelope::verify(&envelope, key, &worker_id, &self.nonces) {
+        let domain = self.sig_domain.load(std::sync::atomic::Ordering::Relaxed);
+        let job = match envelope::verify(&envelope, key, &worker_id, &self.nonces, domain) {
             Ok(j) => j,
             Err(e) => {
                 tracing::warn!(error = %e, "job refused");

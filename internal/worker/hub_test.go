@@ -264,3 +264,64 @@ func TestAOneShotTokenEnrollsOnceAndTheSharedSecretCanBeTurnedOff(t *testing.T) 
 	require.NoError(t, shared.conn.WriteJSON(shared.hello("", "s3cret")))
 	require.Equal(t, "enrollment_refused", shared.read(t)["error"])
 }
+
+func (w *fakeWorker) hello2(workerID, token, nonce string, caps []string) map[string]any {
+	msg := w.hello(workerID, token)
+	pubB64 := msg["pubkey"].(string)
+	ts := msg["ts"].(int64)
+	message := fmt.Sprintf("hello2|%s|%s|https://w.test|%d|%s|%s", workerID, pubB64, ts, nonce, strings.Join(caps, ","))
+	msg["nonce"], msg["caps"] = nonce, caps
+	msg["sig2"] = base64.RawURLEncoding.EncodeToString(ed25519.Sign(w.priv, []byte(message)))
+	return msg
+}
+
+// A worker that says hello with a nonce gets jobs under the domain prefix,
+// cannot have that hello replayed, and cannot be stood in for by its older
+// hellos, which carry none.
+func TestHelloWithANonceCannotBeReplayedOrDowngraded(t *testing.T) {
+	hub, _, url := newHubServer(t, "s3cret")
+	w := dialWorker(t, url)
+	require.NoError(t, w.conn.WriteJSON(w.hello2("", "s3cret", "n1", []string{CapSigDomain})))
+	welcome := w.read(t)
+	require.Equal(t, "welcome", welcome["type"])
+	require.Equal(t, true, welcome["sigDomain"])
+	workerID := welcome["workerId"].(string)
+
+	go func() { _, _ = hub.Dispatch(t0ctx(), Job{Kind: "select", JobID: "s1", WorkerID: workerID}, time.Second) }()
+	var frame map[string]any
+	for frame = w.read(t); frame["type"] != "job"; frame = w.read(t) {
+	}
+	payload, _ := base64.RawURLEncoding.DecodeString(frame["payload"].(string))
+	sig, _ := base64.RawURLEncoding.DecodeString(frame["sig"].(string))
+	serverPub, _ := base64.RawURLEncoding.DecodeString(hub.signer.PublicKeyB64())
+	require.True(t, ed25519.Verify(ed25519.PublicKey(serverPub), append([]byte(JobDomain), payload...), sig))
+
+	replay := &fakeWorker{pub: w.pub, priv: w.priv}
+	replay.conn, _, _ = websocket.DefaultDialer.Dial(url, nil)
+	t.Cleanup(func() { replay.conn.Close() })
+	first := replay.hello2(workerID, "", "n2", []string{CapSigDomain})
+	require.NoError(t, replay.conn.WriteJSON(first))
+	require.Equal(t, "welcome", replay.read(t)["type"])
+
+	again := &fakeWorker{pub: w.pub, priv: w.priv}
+	again.conn, _, _ = websocket.DefaultDialer.Dial(url, nil)
+	t.Cleanup(func() { again.conn.Close() })
+	require.NoError(t, again.conn.WriteJSON(first))
+	require.Equal(t, "hello_replayed", again.read(t)["error"])
+
+	legacy := &fakeWorker{pub: w.pub, priv: w.priv}
+	legacy.conn, _, _ = websocket.DefaultDialer.Dial(url, nil)
+	t.Cleanup(func() { legacy.conn.Close() })
+	require.NoError(t, legacy.conn.WriteJSON(legacy.hello(workerID, "")))
+	require.Equal(t, "hello_downgrade", legacy.read(t)["error"])
+}
+
+// An older worker's hello still gets it in, with bare signatures.
+func TestALegacyHelloStillLinksWithoutDomains(t *testing.T) {
+	_, _, url := newHubServer(t, "s3cret")
+	w := dialWorker(t, url)
+	require.NoError(t, w.conn.WriteJSON(w.hello("", "s3cret")))
+	welcome := w.read(t)
+	require.Equal(t, "welcome", welcome["type"])
+	require.Equal(t, false, welcome["sigDomain"])
+}

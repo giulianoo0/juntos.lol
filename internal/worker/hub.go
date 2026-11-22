@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,21 @@ type hello struct {
 	TS              int64  `json:"ts"`
 	Sig             string `json:"sig"`
 	EnrollmentToken string `json:"enrollmentToken"`
+	// A newer worker adds a nonce, what it can do, and a second signature
+	// over both; the first one stays for servers that do not know them.
+	Nonce string   `json:"nonce"`
+	Caps  []string `json:"caps"`
+	Sig2  string   `json:"sig2"`
+}
+
+// CapSigDomain is a worker that verifies jobs and tickets under their
+// domain prefixes.
+const CapSigDomain = "sigdomain"
+
+// admission is who a hello turned out to be and what it can take.
+type admission struct {
+	workerID string
+	domain   bool
 }
 
 type Result struct {
@@ -68,12 +84,14 @@ type Result struct {
 // link is one connected worker.
 type link struct {
 	workerID string
-	conn     *websocket.Conn
-	send     chan []byte
-	pending  map[string]chan Result
-	mu       sync.Mutex
-	closed   chan struct{}
-	once     sync.Once
+	// domain: jobs to this worker are signed under JobDomain.
+	domain  bool
+	conn    *websocket.Conn
+	send    chan []byte
+	pending map[string]chan Result
+	mu      sync.Mutex
+	closed  chan struct{}
+	once    sync.Once
 }
 
 // Hub accepts worker links and routes jobs to them.
@@ -172,7 +190,8 @@ func (h *Hub) serve(conn *websocket.Conn, ip string) {
 	if err := conn.ReadJSON(&hi); err != nil || hi.Type != "hello" {
 		return
 	}
-	workerID, err := h.admit(ctx, hi)
+	admitted, err := h.admit(ctx, hi)
+	workerID := admitted.workerID
 	waiting = false
 	h.leave(ip)
 	if err != nil {
@@ -181,10 +200,11 @@ func (h *Hub) serve(conn *websocket.Conn, ip string) {
 		return
 	}
 	conn.SetReadLimit(maxFrameBytes)
-	l := &link{workerID: workerID, conn: conn, send: make(chan []byte, 64), pending: map[string]chan Result{}, closed: make(chan struct{})}
+	l := &link{workerID: workerID, domain: admitted.domain, conn: conn, send: make(chan []byte, 64), pending: map[string]chan Result{}, closed: make(chan struct{})}
 	h.registry.Attach(ctx, workerID, hi.PubKey, hi.PublicBase, l)
 	defer h.registry.Detach(workerID, l)
-	welcome, _ := json.Marshal(gin.H{"type": "welcome", "workerId": workerID, "serverPubkey": h.signer.PublicKeyB64()})
+	welcome, _ := json.Marshal(gin.H{"type": "welcome", "workerId": workerID, "serverPubkey": h.signer.PublicKeyB64(),
+		"sigDomain": admitted.domain})
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err := conn.WriteMessage(websocket.TextMessage, welcome); err != nil {
 		return
@@ -234,45 +254,74 @@ func (h *Hub) serve(conn *websocket.Conn, ip string) {
 	}
 }
 
-// admit decides who this is: an enrollment with the shared secret mints a
-// worker id and binds the key; anyone else must sign as the key on file.
-func (h *Hub) admit(ctx context.Context, hi hello) (string, error) {
+// admit decides who this is: an enrollment with a one-shot token or the
+// shared secret mints a worker id and binds the key; anyone else must sign
+// as the key on file. A worker that ever said hello with a nonce must keep
+// doing so, so its old hellos cannot be replayed without one.
+func (h *Hub) admit(ctx context.Context, hi hello) (admission, error) {
 	if hi.PubKey == "" || hi.Sig == "" {
-		return "", errors.New("hello_incomplete")
+		return admission{}, errors.New("hello_incomplete")
 	}
 	now := time.Now().Unix()
 	if hi.TS < now-int64(helloSkew.Seconds()) || hi.TS > now+int64(helloSkew.Seconds()) {
-		return "", errors.New("hello_clock_skew")
+		return admission{}, errors.New("hello_clock_skew")
 	}
 	if !VerifyHello(hi.PubKey, hi.WorkerID, hi.PublicBase, hi.TS, hi.Sig) {
-		return "", errors.New("hello_signature")
+		return admission{}, errors.New("hello_signature")
+	}
+	v2 := hi.Sig2 != ""
+	if v2 {
+		if hi.Nonce == "" || len(hi.Nonce) > 64 || len(hi.Caps) > 16 {
+			return admission{}, errors.New("hello_incomplete")
+		}
+		if !VerifyHello2(hi.PubKey, hi.WorkerID, hi.PublicBase, hi.TS, hi.Nonce, hi.Caps, hi.Sig2) {
+			return admission{}, errors.New("hello_signature")
+		}
+		fresh, err := h.registry.rdb.SetNX(ctx, "hello:nonce:"+hi.PubKey+":"+hi.Nonce, 1, 2*helloSkew+time.Minute).Result()
+		if err != nil {
+			return admission{}, err
+		}
+		if !fresh {
+			return admission{}, errors.New("hello_replayed")
+		}
 	}
 	if err := h.Bases.CheckBase(hi.PublicBase); err != nil {
-		return "", err
+		return admission{}, err
 	}
+	admitted := admission{domain: v2 && slices.Contains(hi.Caps, CapSigDomain)}
 	if hi.WorkerID == "" {
 		id := "w_" + randomID(6)
 		ok, err := h.enrollmentAllowed(ctx, hi.EnrollmentToken, id)
 		if err != nil {
-			return "", err
+			return admission{}, err
 		}
 		if !ok {
-			return "", errors.New("enrollment_refused")
+			return admission{}, errors.New("enrollment_refused")
 		}
 		if err := h.registry.Enroll(ctx, id, hi.PubKey, hi.PublicBase); err != nil {
-			return "", err
+			return admission{}, err
+		}
+		if v2 {
+			h.registry.rememberHello2(ctx, id)
 		}
 		slog.Info("worker enrolled", "worker", id)
-		return id, nil
+		admitted.workerID = id
+		return admitted, nil
 	}
 	known, err := h.registry.PubKey(ctx, hi.WorkerID)
 	if err != nil {
-		return "", err
+		return admission{}, err
 	}
 	if known == "" || subtle.ConstantTimeCompare([]byte(known), []byte(hi.PubKey)) != 1 {
-		return "", errors.New("unknown_worker")
+		return admission{}, errors.New("unknown_worker")
 	}
-	return hi.WorkerID, nil
+	if v2 {
+		h.registry.rememberHello2(ctx, hi.WorkerID)
+	} else if h.registry.speaksHello2(ctx, hi.WorkerID) {
+		return admission{}, errors.New("hello_downgrade")
+	}
+	admitted.workerID = hi.WorkerID
+	return admitted, nil
 }
 
 // enrollmentAllowed spends a one-shot token on id, or accepts the shared
@@ -364,7 +413,7 @@ func (h *Hub) Dispatch(ctx context.Context, job Job, wait time.Duration) (Result
 	if l == nil {
 		return Result{}, ErrWorkerGone
 	}
-	env, err := h.signer.SignJob(job, 2*time.Minute)
+	env, err := h.signer.SignJob(job, 2*time.Minute, l.domain)
 	if err != nil {
 		return Result{}, err
 	}
@@ -414,7 +463,7 @@ func (h *Hub) Send(job Job) error {
 	if l == nil {
 		return ErrWorkerGone
 	}
-	env, err := h.signer.SignJob(job, 2*time.Minute)
+	env, err := h.signer.SignJob(job, 2*time.Minute, l.domain)
 	if err != nil {
 		return err
 	}

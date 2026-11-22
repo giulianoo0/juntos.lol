@@ -94,8 +94,25 @@ type Envelope struct {
 	Sig     string `json:"sig"`
 }
 
-// SignJob wraps a job in an envelope, filling nonce and expiry.
-func (s *Signer) SignJob(job Job, ttl time.Duration) (Envelope, error) {
+// Domain prefixes keep a signature over a job from ever passing as one
+// over a ticket and the other way round. A worker that said it knows them
+// (the "sigdomain" capability in its hello) only gets prefixed signatures;
+// older ones get the bare payload signed, as before.
+const (
+	JobDomain    = "juntos-job-v1\n"
+	TicketDomain = "juntos-ticket-v1\n"
+)
+
+func (s *Signer) sign(domain string, payload []byte) []byte {
+	if domain == "" {
+		return ed25519.Sign(s.key, payload)
+	}
+	return ed25519.Sign(s.key, append([]byte(domain), payload...))
+}
+
+// SignJob wraps a job in an envelope, filling nonce and expiry; domain says
+// the worker verifies over JobDomain+payload.
+func (s *Signer) SignJob(job Job, ttl time.Duration, domain bool) (Envelope, error) {
 	if job.Nonce == "" {
 		job.Nonce = randomID(16)
 	}
@@ -106,7 +123,7 @@ func (s *Signer) SignJob(job Job, ttl time.Duration) (Envelope, error) {
 	if err != nil {
 		return Envelope{}, err
 	}
-	sig := ed25519.Sign(s.key, payload)
+	sig := s.sign(prefixIf(domain, JobDomain), payload)
 	return Envelope{
 		Type:    "job",
 		Payload: base64.RawURLEncoding.EncodeToString(payload),
@@ -125,8 +142,9 @@ type Ticket struct {
 	JTI       string `json:"jti"`
 }
 
-// MintTicket signs a ticket: base64url(payload).base64url(sig).
-func (s *Signer) MintTicket(t Ticket) (string, error) {
+// MintTicket signs a ticket: base64url(payload).base64url(sig); domain says
+// the worker verifies over TicketDomain+payload.
+func (s *Signer) MintTicket(t Ticket, domain bool) (string, error) {
 	if t.JTI == "" {
 		t.JTI = randomID(12)
 	}
@@ -134,14 +152,33 @@ func (s *Signer) MintTicket(t Ticket) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sig := ed25519.Sign(s.key, payload)
+	sig := s.sign(prefixIf(domain, TicketDomain), payload)
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func prefixIf(on bool, domain string) string {
+	if on {
+		return domain
+	}
+	return ""
 }
 
 // VerifyHello checks a worker's signature over its hello line. The public
 // base is signed too: it is what every browser is later sent to, so a
 // replayed hello must not be able to swap it.
 func VerifyHello(pubkeyB64, workerID, publicBase string, ts int64, sigB64 string) bool {
+	return verifyWorkerSig(pubkeyB64, fmt.Sprintf("hello|%s|%s|%s|%d", workerID, pubkeyB64, publicBase, ts), sigB64)
+}
+
+// VerifyHello2 checks the second signature a newer worker puts on its hello:
+// it also covers a nonce, which the server never takes twice, and the
+// capabilities, so neither can be stripped or replayed.
+func VerifyHello2(pubkeyB64, workerID, publicBase string, ts int64, nonce string, caps []string, sigB64 string) bool {
+	message := fmt.Sprintf("hello2|%s|%s|%s|%d|%s|%s", workerID, pubkeyB64, publicBase, ts, nonce, strings.Join(caps, ","))
+	return verifyWorkerSig(pubkeyB64, message, sigB64)
+}
+
+func verifyWorkerSig(pubkeyB64, message, sigB64 string) bool {
 	pub, err := base64.RawURLEncoding.DecodeString(pubkeyB64)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return false
@@ -150,7 +187,6 @@ func VerifyHello(pubkeyB64, workerID, publicBase string, ts int64, sigB64 string
 	if err != nil {
 		return false
 	}
-	message := fmt.Sprintf("hello|%s|%s|%s|%d", workerID, pubkeyB64, publicBase, ts)
 	return ed25519.Verify(ed25519.PublicKey(pub), []byte(message), sig)
 }
 

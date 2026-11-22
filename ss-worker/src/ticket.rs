@@ -26,12 +26,19 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+pub const TICKET_DOMAIN: &[u8] = b"juntos-ticket-v1\n";
+
+/// A ticket is signed under [`TICKET_DOMAIN`] by a server that knows this
+/// worker does, and bare by one that does not yet; both are taken, since
+/// tickets minted before the switch are still out in browsers.
 pub fn verify(raw: &str, key: &VerifyingKey, worker_id: &str) -> anyhow::Result<Ticket> {
     let (payload, sig) = raw.split_once('.').context("ticket has no signature")?;
     let payload_bytes = B64.decode(payload).context("ticket payload")?;
     let sig_bytes = B64.decode(sig).context("ticket signature")?;
     let signature = Signature::from_slice(&sig_bytes).context("ticket signature length")?;
-    key.verify_strict(&payload_bytes, &signature).context("ticket signature")?;
+    key.verify_strict(&[TICKET_DOMAIN, &payload_bytes].concat(), &signature)
+        .or_else(|_| key.verify_strict(&payload_bytes, &signature))
+        .context("ticket signature")?;
     let ticket: Ticket = serde_json::from_slice(&payload_bytes).context("ticket payload")?;
     if ticket.worker_id != worker_id {
         bail!("ticket is for another worker");
@@ -56,7 +63,7 @@ pub fn mint(ticket: &Ticket, key: &ed25519_dalek::SigningKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer, SigningKey};
 
     fn ticket(worker: &str, exp: u64) -> Ticket {
         Ticket {
@@ -80,6 +87,11 @@ mod tests {
         assert!(verify(&mint(&ticket("w1", now_secs() - 1), &key), &vk, "w1").is_err(), "expired");
         let other = SigningKey::generate(&mut rand::thread_rng());
         assert!(verify(&mint(&ticket("w1", now_secs() + 60), &other), &vk, "w1").is_err(), "wrong key");
+        let payload = serde_json::to_vec(&ticket("w1", now_secs() + 60)).unwrap();
+        let domained = format!("{}.{}", B64.encode(&payload), B64.encode(key.sign(&[TICKET_DOMAIN, &payload].concat()).to_bytes()));
+        assert!(verify(&domained, &vk, "w1").is_ok(), "under the domain");
+        let as_job = format!("{}.{}", B64.encode(&payload), B64.encode(key.sign(&[crate::control::envelope::JOB_DOMAIN, &payload].concat()).to_bytes()));
+        assert!(verify(&as_job, &vk, "w1").is_err(), "a job's signature is no ticket's");
         let mut tampered = good.clone();
         tampered.replace_range(0..1, if good.starts_with('A') { "B" } else { "A" });
         assert!(verify(&tampered, &vk, "w1").is_err(), "tampered");
