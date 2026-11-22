@@ -123,12 +123,17 @@ type roomConn struct {
 	// come back as themselves: same id, same capability, screen still up.
 	detached map[string]*detachedSeat
 	// Rung by a timer when a detached seat may have run out.
-	expire     chan struct{}
-	register   chan joinRequest
-	unregister chan *client
-	inbound    chan clientInbound
-	updates    chan Outbound
-	dropped    atomic.Bool
+	expire chan struct{}
+	// Rung by a timer when a held-back waiting broadcast is due.
+	waitingDue chan struct{}
+	// When the last waiting broadcast went out, and whether one is held back.
+	waitingSentAt time.Time
+	waitingHeld   bool
+	register      chan joinRequest
+	unregister    chan *client
+	inbound       chan clientInbound
+	updates       chan Outbound
+	dropped       atomic.Bool
 	// Closed when run returns: whoever would still hand the room something
 	// gives up instead of waiting on a loop that is gone.
 	done chan struct{}
@@ -510,6 +515,7 @@ func (h *Hub) getOrCreateRoom(stored *room.Room) *roomConn {
 		clients:      make(map[string]*client),
 		detached:     make(map[string]*detachedSeat),
 		expire:       make(chan struct{}, 1),
+		waitingDue:   make(chan struct{}, 1),
 		register:     make(chan joinRequest),
 		unregister:   make(chan *client),
 		inbound:      make(chan clientInbound),
@@ -597,6 +603,9 @@ func (r *roomConn) run() {
 		case <-r.expire:
 			r.expireDetached(time.Now())
 			armIdle()
+		case <-r.waitingDue:
+			r.waitingHeld = false
+			r.broadcastWaiting()
 		case event := <-r.inbound:
 			r.handleInbound(event)
 		case event := <-r.updates:
@@ -1090,7 +1099,7 @@ func (r *roomConn) handleInbound(event clientInbound) {
 		}
 		if r.gate != nil {
 			if !r.evaluateGate() {
-				r.broadcastWaiting()
+				r.waitingAfterReport()
 			}
 			return
 		}
@@ -1343,6 +1352,10 @@ func (r *roomConn) broadcastExcept(excluded *client, event Outbound) {
 	}
 }
 
+// send queues event for target. A client whose queue is full has fallen
+// behind for good: dropping what does not fit would leave it on a stale
+// state, so its socket is closed instead. Its seat is held as for any
+// dropped socket, and the reconnect takes it back with a fresh welcome.
 func (r *roomConn) send(target *client, event Outbound) {
 	if target == nil {
 		return
@@ -1350,7 +1363,10 @@ func (r *roomConn) send(target *client, event Outbound) {
 	select {
 	case target.send <- event:
 	default:
-		slog.Warn("websocket client send buffer full", "room_id", r.id, "member_id", target.id)
+		if target.conn != nil && target.lagging.CompareAndSwap(false, true) {
+			slog.Warn("websocket client too slow, closing", "room_id", r.id, "member_id", target.id)
+			_ = target.conn.Close()
+		}
 	}
 }
 

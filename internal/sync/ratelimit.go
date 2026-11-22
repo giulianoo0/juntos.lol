@@ -17,7 +17,13 @@ var (
 		"chat":         {burst: 8, every: time.Second},
 		"stageRequest": {burst: 3, every: 10 * time.Second},
 		"knock":        {burst: 2, every: 30 * time.Second},
+		// The player reports about once a second; every report may wake the
+		// whole room with a waiting broadcast.
+		"ready": {burst: 4, every: 500 * time.Millisecond},
 	}
+	// quietRefusals are types the player sends on its own: a refused one is
+	// dropped without telling the person, who did nothing to cause it.
+	quietRefusals      = map[string]bool{"ready": true, "heartbeat": true}
 	defaultMessageRule = rateRule{burst: 40, every: 50 * time.Millisecond}
 )
 

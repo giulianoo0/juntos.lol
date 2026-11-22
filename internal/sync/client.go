@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -45,6 +46,8 @@ type client struct {
 	localCopy  bool
 	copyFailed int
 	link       linkWatch
+	// lagging is set once the room gave up on a full queue and closed the socket.
+	lagging atomic.Bool
 }
 
 func (c *client) readPump() {
@@ -76,7 +79,7 @@ func (c *client) readPump() {
 		}
 		event := clientInbound{client: c, message: message}
 		if decision := limiter.allow(message.Type, time.Now()); !decision.ok {
-			if !decision.first {
+			if !decision.first || quietRefusals[message.Type] {
 				continue
 			}
 			event = clientInbound{client: c, rateLimited: true}

@@ -164,10 +164,38 @@ func (r *roomConn) dropGate() {
 	r.gate = nil
 }
 
+// waitingEvery is the most often a ready report makes the room tell
+// everyone who it is waiting for: each report would otherwise fan out to the
+// whole room.
+const waitingEvery = 250 * time.Millisecond
+
+// waitingAfterReport is broadcastWaiting for a ready report, at most once per
+// waitingEvery; one asked for sooner is held back and goes out then, read
+// afresh, so the last word is always the current one.
+func (r *roomConn) waitingAfterReport() {
+	if r.gate == nil || r.waitingHeld {
+		return
+	}
+	wait := waitingEvery - time.Since(r.waitingSentAt)
+	if wait <= 0 {
+		r.broadcastWaiting()
+		return
+	}
+	r.waitingHeld = true
+	due := r.waitingDue
+	time.AfterFunc(wait, func() {
+		select {
+		case due <- struct{}{}:
+		default:
+		}
+	})
+}
+
 func (r *roomConn) broadcastWaiting() {
 	if r.gate == nil {
 		return
 	}
+	r.waitingSentAt = time.Now()
 	members := r.members()
 	readiness := make([]MemberReadiness, 0, len(members))
 	for _, member := range members {
