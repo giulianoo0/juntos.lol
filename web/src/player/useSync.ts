@@ -16,6 +16,10 @@ const WAITING_REPORT_MS = 1000
 const READINESS_DEBOUNCE_MS = 100
 const RECONNECT_MIN_MS = 500
 const RECONNECT_MAX_MS = 8000
+/** Refusals that only time fixes (the room or its lobby is full, this
+    network holds too many sockets): asked again slowly, and told once. */
+const REFUSED_LATER = new Set(['room_full', 'lobby_full', 'too_many_connections'])
+const REFUSED_RETRY_MS = 20_000
 /**
  * The server answers every heartbeat, so a heartbeat left unanswered this
  * long means a dead socket whatever its readyState claims — the browser only
@@ -302,6 +306,8 @@ export function useSync(
     let retry: number | null = null
     // A password room said no: the door stays shut until a ticket is in hand.
     let halted = false
+    // The last refusal that only time fixes, told once until a seat is had.
+    let refused = ''
 
     // The socket only opens for a browser that passed the bot check lately.
     const connect = () => {
@@ -374,6 +380,7 @@ export function useSync(
       }
 
       let opened = false
+      let refusedNow = false
       socket.onopen = () => {
         opened = true
         attempt = 0
@@ -412,7 +419,7 @@ export function useSync(
         // day's check ran out, or the room is no more.
         if (!opened && !tvToken) forgetHuman()
         if (disposed || halted || socketRef.current !== socket) return
-        const backoff = Math.min(RECONNECT_MIN_MS * 2 ** attempt, RECONNECT_MAX_MS)
+        const backoff = refusedNow ? REFUSED_RETRY_MS : Math.min(RECONNECT_MIN_MS * 2 ** attempt, RECONNECT_MAX_MS)
         attempt += 1
         retry = window.setTimeout(connect, backoff * (0.75 + Math.random() * 0.5))
         if (!opened) {
@@ -460,6 +467,7 @@ export function useSync(
             }))
             break
           case 'welcome':
+            refused = ''
             setDoor('in')
             seatRef.current = { roomId, memberId: message.memberId ?? '', capability: message.capability ?? '' }
             for (const payload of pendingChatRef.current.splice(0)) socket.send(JSON.stringify({ type: 'chat', ...payload }))
@@ -484,6 +492,11 @@ export function useSync(
             setWaiting({ targetMs: message.targetMs ?? 0, readiness: message.readiness ?? [] })
             break
           case 'error':
+            if (REFUSED_LATER.has(message.error ?? '')) {
+              refusedNow = true
+              if (refused === message.error) break
+              refused = message.error ?? ''
+            }
             if (message.error === 'password_required' || message.error === 'bad_ticket') {
               halted = true
               setDoor(message.error === 'bad_ticket' ? 'badPassword' : 'password')

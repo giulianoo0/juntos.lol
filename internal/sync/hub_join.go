@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/giulianoo0/ss/internal/clientip"
 	"github.com/giulianoo0/ss/internal/room"
 )
 
@@ -21,10 +22,15 @@ import (
 var ticketTTL = 2 * time.Minute
 
 // lobbyWait is how long a guest knocks before the knock lapses; lobbyPing is
-// how often the socket is checked for a guest who gave up.
-const (
-	lobbyWait = 10 * time.Minute
-	lobbyPing = 15 * time.Second
+// how often the socket is checked for a guest who gave up. A room hears at
+// most maxKnocksPerRoom knocks at once, and one subscriber knocks on at most
+// maxKnocksPerIP doors at once, so nobody fills a host's list. Variables so
+// tests can shrink them.
+var (
+	lobbyWait        = 5 * time.Minute
+	lobbyPing        = 15 * time.Second
+	maxKnocksPerRoom = 10
+	maxKnocksPerIP   = 3
 )
 
 // ActivityNotifier hears what a room is doing, for whatever mirrors it
@@ -50,7 +56,9 @@ type joinBook struct {
 
 type knock struct {
 	nickname string
-	decision chan bool
+	// subscriber is the knocking address's block, "" when untrusted.
+	subscriber string
+	decision   chan bool
 }
 
 func (b *joinBook) init() {
@@ -117,7 +125,7 @@ func (h *Hub) validTicket(roomID, ticket string) bool {
 // otherwise the room's mode decides.
 // An approval room parks the socket in the lobby until the host answers.
 // It returns the handshake error to send, and whether one was already sent.
-func (h *Hub) admit(conn *websocket.Conn, storedRoom *room.Room, hello Inbound, identity Identity) (string, bool) {
+func (h *Hub) admit(conn *websocket.Conn, storedRoom *room.Room, hello Inbound, identity Identity, ip string) (string, bool) {
 	if storedRoom.OwnerToken != "" && hello.OwnerToken != "" &&
 		subtle.ConstantTimeCompare([]byte(storedRoom.OwnerToken), []byte(hello.OwnerToken)) == 1 {
 		return "", false
@@ -141,18 +149,22 @@ func (h *Hub) admit(conn *websocket.Conn, storedRoom *room.Room, hello Inbound, 
 		if identity.TV && h.accountSeated(identity.AccountID, storedRoom.ID) {
 			return "", false
 		}
-		return h.waitInLobby(conn, storedRoom.ID, hello.Nickname)
+		return h.waitInLobby(conn, storedRoom.ID, hello.Nickname, clientip.Subscriber(ip))
 	}
 	return "", false
 }
 
 // waitInLobby knocks on the host's door and holds the socket until the host
 // answers, the guest leaves, or the knock lapses.
-func (h *Hub) waitInLobby(conn *websocket.Conn, roomID, nickname string) (string, bool) {
+func (h *Hub) waitInLobby(conn *websocket.Conn, roomID, nickname, subscriber string) (string, bool) {
 	h.join.init()
 	requestID := newRequestID()
-	pending := &knock{nickname: nickname, decision: make(chan bool, 1)}
+	pending := &knock{nickname: nickname, subscriber: subscriber, decision: make(chan bool, 1)}
 	h.join.mu.Lock()
+	if len(h.join.knocks[roomID]) >= maxKnocksPerRoom || subscriber != "" && h.knocksFrom(subscriber) >= maxKnocksPerIP {
+		h.join.mu.Unlock()
+		return "lobby_full", false
+	}
 	if h.join.knocks[roomID] == nil {
 		h.join.knocks[roomID] = make(map[string]*knock)
 	}
@@ -204,6 +216,20 @@ func (h *Hub) waitInLobby(conn *websocket.Conn, roomID, nickname string) (string
 			return "server_stopping", false
 		}
 	}
+}
+
+// knocksFrom counts the knocks one subscriber has waiting, in every room.
+// The caller holds h.join.mu.
+func (h *Hub) knocksFrom(subscriber string) int {
+	count := 0
+	for _, room := range h.join.knocks {
+		for _, pending := range room {
+			if pending.subscriber == subscriber {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 // handleAdmission is the host answering a knock.

@@ -71,6 +71,7 @@ type Hub struct {
 	capabilities map[string]map[string]string
 	grants       map[string]map[stageGrantKey]time.Time
 	join         joinBook
+	conns        connLimits
 	accounts     Accounts
 	// presence counts, per signed-in account, its seats in each room.
 	presence map[int64]map[string]int
@@ -292,6 +293,17 @@ func (h *Hub) HandleWS(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
+	ip := h.requestIP(c.Request)
+	// Refused after the upgrade, not with a 403: a browser cannot tell a
+	// refused upgrade from a lapsed human check, and would solve Turnstile
+	// again for nothing.
+	release, errCode := h.conns.acquire(ip, roomID, time.Now())
+	if errCode != "" {
+		slog.WarnContext(c.Request.Context(), "websocket refused", "room_id", roomID, "reason", errCode)
+		writeHandshakeError(conn, errCode)
+		return
+	}
+	defer release()
 	conn.SetReadLimit(maxWSMessageBytes)
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return
@@ -323,12 +335,11 @@ func (h *Hub) HandleWS(c *gin.Context) {
 		writeHandshakeError(conn, "server_stopping")
 		return
 	}
-	ip := h.requestIP(c.Request)
 	if errCode := h.refuseBanned(c.Request.Context(), storedRoom.ID, hello, identity, ip); errCode != "" {
 		writeHandshakeError(conn, errCode)
 		return
 	}
-	if errCode, sent := h.admit(conn, storedRoom, hello, identity); errCode != "" || sent {
+	if errCode, sent := h.admit(conn, storedRoom, hello, identity, ip); errCode != "" || sent {
 		if !sent {
 			writeHandshakeError(conn, errCode)
 		}
