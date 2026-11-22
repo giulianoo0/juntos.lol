@@ -7,6 +7,7 @@ import (
 	"github.com/giulianoo0/ss/internal/remux"
 	"github.com/giulianoo0/ss/internal/usage"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 )
@@ -689,10 +690,23 @@ const ghostWorkerAge = time.Hour
 // the relay must not become an open proxy to arbitrary fleet addresses.
 func (s *Service) RelayTarget(workerID string) (string, bool) {
 	w, ok := s.Registry.Get(workerID)
-	if !ok || !w.Heartbeat.Relayed || w.PublicBase == "" {
+	if !ok || !w.Heartbeat.Relayed || w.PublicBase == "" || s.basePolicy().CheckBase(w.PublicBase) != nil {
 		return "", false
 	}
 	return w.PublicBase, true
+}
+
+// RelayDial is the relay's only way out: to addresses the base policy
+// allows, checked after resolving.
+func (s *Service) RelayDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return s.basePolicy().Dial(ctx, network, addr)
+}
+
+func (s *Service) basePolicy() BasePolicy {
+	if s.Hub == nil {
+		return BasePolicy{}
+	}
+	return s.Hub.Bases
 }
 
 func (s *Service) placeLive(now time.Time) (Worker, error) {

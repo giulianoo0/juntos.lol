@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -71,6 +72,17 @@ type Config struct {
 	PublicOrigin           string
 	BehindCloudflare       bool
 	WorkerRelayBase        string
+	// WorkerAllowPrivateBase lets a worker name an http or private address
+	// as its public base: local stacks and tests. WORKER_ALLOW_PRIVATE_BASE,
+	// on by default only when PUBLIC_ORIGIN is plain http.
+	WorkerAllowPrivateBase bool
+	// WorkerBaseAllowCIDRs are non-public ranges a worker base may still
+	// resolve into (a tailnet the server reaches). WORKER_BASE_ALLOW_CIDRS.
+	WorkerBaseAllowCIDRs []netip.Prefix
+	// WorkerSharedSecretEnroll keeps WORKER_ENROLLMENT_SECRET good for new
+	// enrollments beside the one-shot tokens. WORKER_SHARED_SECRET_ENROLL,
+	// on unless "false" or "0".
+	WorkerSharedSecretEnroll bool
 
 	RemoteRemuxAPIBase string
 	// YoutubeFleetEnabled lets a browser start a YouTube link on the fleet;
@@ -261,6 +273,27 @@ func Load() (Config, error) {
 	cfg.PublicOrigin = strings.TrimSuffix(os.Getenv("PUBLIC_ORIGIN"), "/")
 	cfg.BehindCloudflare = os.Getenv("TRUSTED_EDGE") == "cloudflare"
 	cfg.WorkerRelayBase = strings.TrimSuffix(os.Getenv("WORKER_RELAY_BASE"), "/")
+	switch os.Getenv("WORKER_ALLOW_PRIVATE_BASE") {
+	case "1", "true":
+		cfg.WorkerAllowPrivateBase = true
+	case "":
+		cfg.WorkerAllowPrivateBase = strings.HasPrefix(cfg.PublicOrigin, "http://")
+	}
+	for _, field := range strings.Split(os.Getenv("WORKER_BASE_ALLOW_CIDRS"), ",") {
+		if field = strings.TrimSpace(field); field == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(field)
+		if err != nil {
+			return Config{}, fmt.Errorf("WORKER_BASE_ALLOW_CIDRS: %w", err)
+		}
+		cfg.WorkerBaseAllowCIDRs = append(cfg.WorkerBaseAllowCIDRs, prefix.Masked())
+	}
+	switch os.Getenv("WORKER_SHARED_SECRET_ENROLL") {
+	case "false", "0":
+	default:
+		cfg.WorkerSharedSecretEnroll = true
+	}
 	cfg.RemoteRemuxAPIBase = strings.TrimSuffix(os.Getenv("REMOTE_REMUX_API_BASE"), "/")
 	switch os.Getenv("YOUTUBE_FLEET_ENABLED") {
 	case "false", "0":

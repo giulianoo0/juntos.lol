@@ -99,6 +99,7 @@ func main() {
 	}
 	registry := worker.NewRegistry(rdb, worker.NewPGEnrollments(pool))
 	workerHub := worker.NewHub(registry, signer, cfg.WorkerEnrollmentSecret)
+	workerHub.Bases = worker.BasePolicy{AllowPrivate: cfg.WorkerAllowPrivateBase, Allow: cfg.WorkerBaseAllowCIDRs}
 	quota := httpapi.NewQuota(rdb, cfg.TorrentDispatchPerHour, cfg.TorrentConcurrentJobs, cfg.TorrentBytesPerDayGB<<30)
 	torrents := &worker.Service{
 		Registry:  registry,
