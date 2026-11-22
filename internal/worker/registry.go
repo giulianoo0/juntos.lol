@@ -165,10 +165,9 @@ func (r *Registry) Observe(ctx context.Context, id string, l *link, hb Heartbeat
 		return false
 	}
 	w.LastSeen = time.Now()
+	// The base is the one the signed hello named and the policy passed; a
+	// heartbeat is not signed and does not get to move it.
 	w.Heartbeat = hb
-	if hb.PublicBase != "" {
-		w.PublicBase = hb.PublicBase
-	}
 	r.mu.Unlock()
 	r.rdb.ZAdd(ctx, workersBySeen, redis.Z{Score: float64(time.Now().Unix()), Member: id})
 	if hb.Cert != nil && hb.Cert.NotAfter != nil {

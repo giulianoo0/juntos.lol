@@ -76,6 +76,8 @@ type link struct {
 
 // Hub accepts worker links and routes jobs to them.
 type Hub struct {
+	// Bases is what a worker may name as its public base.
+	Bases    BasePolicy
 	registry *Registry
 	signer   *Signer
 	secret   string
@@ -237,6 +239,9 @@ func (h *Hub) admit(ctx context.Context, hi hello) (string, error) {
 	}
 	if !VerifyHello(hi.PubKey, hi.WorkerID, hi.PublicBase, hi.TS, hi.Sig) {
 		return "", errors.New("hello_signature")
+	}
+	if err := h.Bases.CheckBase(hi.PublicBase); err != nil {
+		return "", err
 	}
 	if hi.WorkerID == "" {
 		if hi.EnrollmentToken == "" || subtle.ConstantTimeCompare([]byte(hi.EnrollmentToken), []byte(h.secret)) != 1 {
