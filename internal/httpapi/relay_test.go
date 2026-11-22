@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	"github.com/giulianoo0/ss/internal/config"
 	"github.com/giulianoo0/ss/internal/worker"
 )
 
@@ -106,4 +107,21 @@ func TestRelayRefusesABaseThatResolvesInside(t *testing.T) {
 	RegisterRelayRoute(r, service)
 	rec := relayDo(t, r, httptest.NewRequest(http.MethodGet, "/relay/w_1/v1/f/t.s", nil))
 	require.Equal(t, http.StatusNotFound, rec.StatusCode)
+}
+
+func TestThePublicFleetDoesNotSayWhichBuildAWorkerRuns(t *testing.T) {
+	_, rdb := newRedis(t)
+	signer, _ := worker.LoadOrCreateSigner("")
+	registry := worker.NewRegistry(rdb, worker.NewMemoryEnrollments())
+	service := &worker.Service{Registry: registry, Hub: worker.NewHub(registry, signer, "secret"), Signer: signer, Blocklist: &worker.Blocklist{}}
+	registry.Attach(context.Background(), "w_1", "pk", "https://w.example.com", nil)
+	registry.Observe(context.Background(), "w_1", nil, worker.Heartbeat{Version: "0.9.1", UptimeSecs: 99, Ready: true})
+	r := gin.New()
+	RegisterTorrentRoutes(r.Group("/api"), config.Config{}, TorrentAccess{Service: service})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/fleet", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"w_1"`)
+	require.NotContains(t, rec.Body.String(), "0.9.1")
+	require.NotContains(t, rec.Body.String(), "uptimeSecs")
 }
