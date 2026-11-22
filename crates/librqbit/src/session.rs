@@ -120,6 +120,7 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
+    pub(crate) public_only: bool,
 
     // Lifecycle management
     cancellation_token: CancellationToken,
@@ -479,6 +480,10 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Never reach a private or special address through a tracker, a tracker
+    /// redirect or a peer: for a session running on a server.
+    pub public_network_only: bool,
 }
 
 impl Default for SessionOptions {
@@ -507,6 +512,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            public_network_only: false,
         }
     }
 }
@@ -727,6 +733,14 @@ impl Session {
                         .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
                 );
 
+                let builder = if opts.public_network_only {
+                    builder
+                        .redirect(reqwest::redirect::Policy::none())
+                        .dns_resolver(crate::public_net::PublicResolver)
+                } else {
+                    builder
+                };
+
                 builder
                     .user_agent(&client_name_and_version)
                     .build()
@@ -813,6 +827,7 @@ impl Session {
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
+                public_only: opts.public_network_only,
                 peer_limit: opts.peer_limit,
                 client_name_and_version,
 
@@ -1577,16 +1592,49 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.udp_tracker_client.clone(),
-        );
+        let announce_port = self.announce_port().unwrap_or(4240);
+        let tracker_rx = if self.public_only {
+            trackers.retain(crate::public_net::tracker_allowed);
+            let (peer_id, reqwest_client, udp_client) = (
+                self.peer_id,
+                self.reqwest_client.clone(),
+                self.udp_tracker_client.clone(),
+            );
+            let pinned = async move {
+                let mut kept = HashSet::new();
+                for tracker in trackers {
+                    let tracker = if tracker.scheme() == "udp" {
+                        crate::public_net::pin_udp_tracker(tracker).await
+                    } else {
+                        Some(tracker)
+                    };
+                    kept.extend(tracker);
+                }
+                TrackerComms::start(
+                    info_hash,
+                    peer_id,
+                    kept,
+                    Box::new(tracker_rx_stats),
+                    force_tracker_interval,
+                    announce_port,
+                    reqwest_client,
+                    udp_client,
+                )
+                .unwrap_or_else(|| futures::stream::empty().boxed())
+            };
+            Some(futures::stream::once(pinned).flatten().boxed())
+        } else {
+            TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                trackers.into_iter().collect(),
+                Box::new(tracker_rx_stats),
+                force_tracker_interval,
+                announce_port,
+                self.reqwest_client.clone(),
+                self.udp_tracker_client.clone(),
+            )
+        };
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None

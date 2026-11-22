@@ -303,6 +303,8 @@ impl Engine {
                 .collect(),
             runtime_worker_threads: Some(cfg.blocking_threads()),
             peer_limit: Some(cfg.per_torrent_peer_limit),
+            public_network_only: true,
+            disable_local_service_discovery: true,
             ..Default::default()
         };
         opts.listen = Some(ListenerOptions {

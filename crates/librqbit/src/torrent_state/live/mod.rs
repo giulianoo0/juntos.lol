@@ -661,7 +661,9 @@ impl TorrentStateLive {
                 continue;
             }
 
-            if session.blocklist.has(addr.ip()) {
+            if session.blocklist.has(addr.ip())
+                || (session.public_only && !crate::public_net::is_public_ip(addr.ip()))
+            {
                 session
                     .stats
                     .counters
