@@ -16,10 +16,10 @@ import type { WatchStatus } from './subscriptions'
 
 /** Where a member reaches the room's cameras and voices. */
 export interface CallRelay {
-  /** The relay with the subscribe token. */
+  /** The relay with the subscribe token; empty while nobody is on the call and the room has no relay yet. */
   url: string
-  /** The relay with the publish token: every member may send their own camera and voice. */
-  publishUrl: string
+  /** The relay with the publish token, for a member who asked to go on the call: every member may send their own camera and voice. */
+  publishUrl?: string
   /** The WebSocket way onto the same broadcasts, for WebKit and for a network that drops UDP. Read-only; may be relative. */
   bridge?: string
   /** The bridge that also takes this member's own camera and voice. */
@@ -27,6 +27,8 @@ export interface CallRelay {
   base: string
   /** This member's own broadcast path. */
   path: string
+  /** Asks again, the same way: a fresh bridge ticket for a connection that outlives one. */
+  refresh?: () => Promise<CallRelay>
 }
 
 /** One member's camera and voice under a room's base. */
@@ -34,14 +36,17 @@ export function callPath(base: string, memberId: string): string {
   return `${base}/av/${memberId}.hang`
 }
 
-export async function fetchCallRelay(roomId: string, memberId: string, capability: string): Promise<CallRelay> {
+/** The room's call relay; `publish` asks for the token that sends, which is what makes the relay. */
+export async function fetchCallRelay(roomId: string, memberId: string, capability: string, publish = false): Promise<CallRelay> {
   const response = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/call/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ memberId, capability }),
+    body: JSON.stringify({ memberId, capability, publish }),
   })
   if (!response.ok) throw await relayRefusal(response, 'call_disabled')
-  return await response.json() as CallRelay
+  const relay = await response.json() as CallRelay
+  relay.refresh = () => fetchCallRelay(roomId, memberId, capability, publish)
+  return relay
 }
 
 /** A camera tile is small: 360p is plenty, and keeps a dozen of them inside a modest downlink. */
@@ -102,7 +107,10 @@ export interface CallPublisher {
 export async function publishCall(relay: CallRelay): Promise<CallPublisher> {
   const Publish = await import('@moq/publish')
   const { Net, Signals } = Publish
-  const connection = relayConnection(Net, relay.publishUrl, relay.publishBridge)
+  if (!relay.publishUrl) throw new Error('call relay without a publish token')
+  const refresh = relay.refresh
+  const connection = relayConnection(Net, relay.publishUrl, relay.publishBridge,
+    refresh ? () => refresh().then((next) => next.publishBridge) : undefined)
   const videoSource = new Signals.Signal<Publish.Video.Source | undefined>(undefined)
   const videoEnabled = new Signals.Signal(false)
   const audioSource = new Signals.Signal<Publish.Audio.Source | undefined>(undefined)

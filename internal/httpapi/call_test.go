@@ -40,7 +40,7 @@ func TestCallTokenGivesEveryMemberTheirOwnPath(t *testing.T) {
 	router := newCallRouter(t, screenshareCfg, testMemberAuthorizer{allowed: true})
 
 	for _, member := range []string{"m1", "m2"} {
-		w := doScreenshareJSON(router, "/api/rooms/r1/call/token", `{"memberId":"`+member+`","capability":"secret-capability"}`)
+		w := doScreenshareJSON(router, "/api/rooms/r1/call/token", `{"memberId":"`+member+`","capability":"secret-capability","publish":true}`)
 		require.Equal(t, http.StatusOK, w.Code)
 		var relay callRelayResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &relay))
@@ -50,7 +50,19 @@ func TestCallTokenGivesEveryMemberTheirOwnPath(t *testing.T) {
 		require.Equal(t, relay.Base+"/av/"+member+".hang", relay.Path)
 		require.True(t, strings.HasPrefix(relay.Bridge, "/moq-bridge?t="), relay.Bridge)
 		require.Equal(t, relay.Path, bridgeTicket(t, relay.PublishBridge)["w"])
+		require.Equal(t, member, bridgeTicket(t, relay.Bridge)["m"])
 	}
+}
+
+func TestCallTokenKeepsThePublishTokenForMembersGoingOnTheCall(t *testing.T) {
+	router := newCallRouter(t, screenshareCfg, testMemberAuthorizer{allowed: true})
+	w := doScreenshareJSON(router, "/api/rooms/r1/call/token", `{"memberId":"m2","capability":"secret-capability"}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	var relay callRelayResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &relay))
+	require.Equal(t, "https://relay.example.test/sub-token", relay.URL)
+	require.Empty(t, relay.PublishURL)
+	require.Empty(t, relay.PublishBridge)
 }
 
 func TestCallTokenRefusesStrangers(t *testing.T) {

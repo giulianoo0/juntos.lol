@@ -186,17 +186,66 @@ func TestAKickMovesTheRoomToANewRelayAndDropsTheOld(t *testing.T) {
 	}
 }
 
-func TestARoomsFirstRelayLeavesItsEpochAlone(t *testing.T) {
-	rooms, store, _ := setup(t)
+func TestARoomGetsARelayOnlyWhenSomeonePublishes(t *testing.T) {
+	rooms, store, cf := setup(t)
 	ctx := context.Background()
 	newRoom(t, store, "AAAA")
+	if _, err := rooms.Existing(ctx, "AAAA"); !errors.Is(err, ErrNoRelay) || cf.count() != 0 {
+		t.Fatalf("a look made a relay: %v, %d relays", err, cf.count())
+	}
 	first, err := rooms.ForRoom(ctx, "AAAA")
 	if err != nil {
 		t.Fatal(err)
 	}
+	seen, err := rooms.Existing(ctx, "AAAA")
+	if err != nil || seen != first {
+		t.Fatalf("existing = %+v, %v; made %+v", seen, err, first)
+	}
 	stored, _ := store.Get(ctx, "AAAA")
 	if first.Epoch != 0 || stored.RelayEpoch != 0 {
 		t.Fatalf("a fresh room's relay moved its epoch: relay %d, room %d", first.Epoch, stored.RelayEpoch)
+	}
+}
+
+func TestTheRelayCapHoldsNewRoomsButNotMoves(t *testing.T) {
+	rooms, store, _ := setup(t)
+	ctx := context.Background()
+	rooms.Limit(1)
+	newRoom(t, store, "AAAA")
+	newRoom(t, store, "BBBB")
+	if _, err := rooms.ForRoom(ctx, "AAAA"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rooms.ForRoom(ctx, "BBBB"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("past the cap: %v", err)
+	}
+	if moved, err := rooms.Rotate(ctx, "AAAA"); err != nil || !moved {
+		t.Fatalf("a move at the cap: %v, %v", moved, err)
+	}
+}
+
+func TestKicksInARowShareOneMove(t *testing.T) {
+	rooms, store, _ := setup(t)
+	ctx := context.Background()
+	newRoom(t, store, "AAAA")
+	if _, err := rooms.ForRoom(ctx, "AAAA"); err != nil {
+		t.Fatal(err)
+	}
+	moveGap = 200 * time.Millisecond
+	t.Cleanup(func() { moveGap = 20 * time.Second })
+	var mu sync.Mutex
+	moved := 0
+	count := func() { mu.Lock(); moved++; mu.Unlock() }
+	rooms.MoveAfterKick(ctx, "AAAA", count)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() { defer wg.Done(); rooms.MoveAfterKick(ctx, "AAAA", count) }()
+	}
+	wg.Wait()
+	before, _ := store.Get(ctx, "AAAA")
+	if moved != 2 || before.RelayEpoch != 2 {
+		t.Fatalf("moved %d times, epoch %d; want the first kick and one for the rest", moved, before.RelayEpoch)
 	}
 }
 
@@ -293,7 +342,7 @@ func TestTheSharedRelayIsTheSameForEveryRoom(t *testing.T) {
 
 func TestABridgeTicketCarriesTheRoomSigned(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	raw := BridgeURL("/moq-bridge", "0123456789abcdef0123456789abcdef", "juntos/ROOM/secret", "https://relay.example/sub", now)
+	raw := BridgeURL("/moq-bridge", "0123456789abcdef0123456789abcdef", "juntos/ROOM/secret", "https://relay.example/sub", "m7", now)
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Path != "/moq-bridge" {
 		t.Fatalf("bridge url %q: %v", raw, err)
@@ -309,13 +358,13 @@ func TestABridgeTicketCarriesTheRoomSigned(t *testing.T) {
 	}
 	body, _ := base64.RawURLEncoding.DecodeString(payload)
 	var ticket struct {
-		B, U string
-		E    int64
+		B, U, M string
+		E       int64
 	}
 	if err := json.Unmarshal(body, &ticket); err != nil {
 		t.Fatal(err)
 	}
-	if ticket.B != "juntos/ROOM/secret" || ticket.U != "https://relay.example/sub" || ticket.E != now.Add(TicketTTL).Unix() {
+	if ticket.B != "juntos/ROOM/secret" || ticket.U != "https://relay.example/sub" || ticket.M != "m7" || ticket.E != now.Add(TicketTTL).Unix() {
 		t.Fatalf("ticket = %+v", ticket)
 	}
 }
@@ -333,11 +382,11 @@ func TestAPublishTicketNamesTheOnePathItMayWrite(t *testing.T) {
 		}
 		return ticket
 	}
-	ticket := decode(BridgePublishURL("/moq-bridge", secret, "juntos/ROOM/secret", "https://relay.example/sub", "https://relay.example/pub", "juntos/ROOM/secret/m2.hang", now))
+	ticket := decode(BridgePublishURL("/moq-bridge", secret, "juntos/ROOM/secret", "https://relay.example/sub", "https://relay.example/pub", "juntos/ROOM/secret/m2.hang", "m2", now))
 	if ticket["p"] != "https://relay.example/pub" || ticket["w"] != "juntos/ROOM/secret/m2.hang" || ticket["b"] != "juntos/ROOM/secret" {
 		t.Fatalf("publish ticket = %+v", ticket)
 	}
-	watching := decode(BridgeURL("/moq-bridge", secret, "juntos/ROOM/secret", "https://relay.example/sub", now))
+	watching := decode(BridgeURL("/moq-bridge", secret, "juntos/ROOM/secret", "https://relay.example/sub", "m2", now))
 	if _, ok := watching["p"]; ok {
 		t.Fatalf("a watch ticket carries a publish token: %+v", watching)
 	}

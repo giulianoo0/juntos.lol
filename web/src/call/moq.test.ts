@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { keepAskingForRelay, relayConnection, watchConnection } from './moq'
+import { bridgeTicketExpiry, keepAskingForRelay, relayConnection, watchConnection } from './moq'
 
 const WKWEBVIEW = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)'
 const CHROME = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36'
@@ -91,6 +91,20 @@ describe('keepAskingForRelay', () => {
     expect(refused).toHaveBeenCalledTimes(1)
   })
 
+  it('hands on a room with no relay yet and asks again until it has one', async () => {
+    vi.useFakeTimers()
+    const answers = [{ url: '' }, { url: '' }, { url: 'r' }]
+    const ask = vi.fn(async () => answers.shift()!)
+    const got = vi.fn()
+    keepAskingForRelay(ask, got, 'call_disabled')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(got).toHaveBeenLastCalledWith({ url: '' })
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(got).toHaveBeenLastCalledWith({ url: 'r' })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(ask).toHaveBeenCalledTimes(3)
+  })
+
   it('asks no more once cancelled', async () => {
     vi.useFakeTimers()
     const ask = vi.fn(async () => { throw new Error('relay_unavailable') })
@@ -99,5 +113,40 @@ describe('keepAskingForRelay', () => {
     cancel()
     await vi.advanceTimersByTimeAsync(60_000)
     expect(ask).toHaveBeenCalledTimes(1)
+  })
+})
+
+function ticketURL(expirySeconds: number): string {
+  const payload = btoa(JSON.stringify({ b: 'juntos/R1/s', u: 'https://relay.test/sub', e: expirySeconds }))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return `/moq-bridge?t=${payload}.sig`
+}
+
+describe('bridge tickets', () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+
+  it('reads when a ticket ends', () => {
+    expect(bridgeTicketExpiry(new URL(ticketURL(1_800_000_000), 'https://juntos.test'))).toBe(1_800_000_000_000)
+    expect(bridgeTicketExpiry(new URL('https://juntos.test/moq-bridge?t=garbage'))).toBeNull()
+  })
+
+  it('puts a fresh ticket in the bridge URL before the old one ends', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('location', { href: 'https://juntos.test/room/R1' })
+    const now = Date.now()
+    const Reload = vi.fn(function Reload(this: { props: unknown; closed: Promise<void> }, props: unknown) {
+      this.props = props
+      this.closed = new Promise(() => undefined)
+    })
+    const net = { Connection: { Reload, isWebTransportSupported: () => true } } as never
+    const fresh = ticketURL(Math.floor(now / 1000) + 3_600)
+    const renew = vi.fn(async () => fresh)
+    relayConnection(net, 'https://relay.test/pub', ticketURL(Math.floor(now / 1000) + 15 * 60), renew)
+    const { websocket } = Reload.mock.calls[0][0] as { websocket: { url: URL } }
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    expect(renew).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2 * 60_000)
+    expect(renew).toHaveBeenCalledTimes(1)
+    expect(websocket.url.href).toBe(new URL(fresh, 'https://juntos.test').href)
   })
 })

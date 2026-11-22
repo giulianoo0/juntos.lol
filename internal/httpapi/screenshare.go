@@ -71,32 +71,55 @@ func screenshareMember(c *gin.Context, store *room.Store, authorizer stageAuthor
 
 // roomRelay answers for the request when the room has no relay to give.
 func roomRelay(c *gin.Context, relays *moqrelay.Rooms, roomID string) (moqrelay.Relay, bool) {
-	relay, err := relays.ForRoom(c.Request.Context(), roomID)
+	relay, _, ok := lookRelay(c, relays, roomID, true)
+	return relay, ok
+}
+
+// lookRelay is roomRelay for a member who may only be watching: without
+// create, a room nobody publishes in answers idle and gets no relay made.
+func lookRelay(c *gin.Context, relays *moqrelay.Rooms, roomID string, create bool) (relay moqrelay.Relay, idle bool, ok bool) {
+	var err error
+	if create {
+		relay, err = relays.ForRoom(c.Request.Context(), roomID)
+	} else {
+		relay, err = relays.Existing(c.Request.Context(), roomID)
+	}
 	switch {
+	case errors.Is(err, moqrelay.ErrNoRelay):
+		return moqrelay.Relay{}, true, true
 	case errors.Is(err, room.ErrNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "room_not_found"})
 	case err != nil:
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "relay_unavailable"})
 	default:
-		return relay, true
+		return relay, false, true
 	}
-	return moqrelay.Relay{}, false
+	return moqrelay.Relay{}, false, false
 }
 
-// bridgeURL is the WebKit bridge with this room's ticket; empty without a bridge.
-func bridgeURL(cfg config.Config, relay moqrelay.Relay, base string) string {
-	if cfg.MoqBridgeURL == "" {
+// bridgeURL is the WebKit bridge with this member's ticket to the room; empty
+// without a bridge or a relay.
+func bridgeURL(cfg config.Config, relay moqrelay.Relay, base, member string) string {
+	if cfg.MoqBridgeURL == "" || relay.URL == "" {
 		return ""
 	}
-	return moqrelay.BridgeURL(cfg.MoqBridgeURL, cfg.MoqBridgeSecret, base, relay.SubscribeURL(), time.Now())
+	return moqrelay.BridgeURL(cfg.MoqBridgeURL, cfg.MoqBridgeSecret, base, relay.SubscribeURL(), member, time.Now())
 }
 
 // publishBridgeURL is the bridge for a member who may write path; empty without a bridge.
-func publishBridgeURL(cfg config.Config, relay moqrelay.Relay, base, path string) string {
+func publishBridgeURL(cfg config.Config, relay moqrelay.Relay, base, path, member string) string {
 	if cfg.MoqBridgeURL == "" {
 		return ""
 	}
-	return moqrelay.BridgePublishURL(cfg.MoqBridgeURL, cfg.MoqBridgeSecret, base, relay.SubscribeURL(), relay.PublishURL(), path, time.Now())
+	return moqrelay.BridgePublishURL(cfg.MoqBridgeURL, cfg.MoqBridgeSecret, base, relay.SubscribeURL(), relay.PublishURL(), path, member, time.Now())
+}
+
+// watchURL is where a member watches: empty while the room has no relay.
+func watchURL(relay moqrelay.Relay) string {
+	if relay.URL == "" {
+		return ""
+	}
+	return relay.SubscribeURL()
 }
 
 func screenshareRelay(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, authorizer stageAuthorizer) gin.HandlerFunc {
@@ -118,26 +141,27 @@ func screenshareRelay(store *room.Store, cfg config.Config, relays *moqrelay.Roo
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			return
 		}
-		relay, ok := roomRelay(c, relays, storedRoom.ID)
+		// Asking for the token comes before the screen starts, so it only
+		// looks at a grant; starting is what spends it.
+		publish := authorizer.AuthorizeStage(storedRoom, request.MemberID, request.Capability, room.StageScreen, false)
+		writing := publish && request.Publish
+		relay, _, ok := lookRelay(c, relays, storedRoom.ID, writing)
 		if !ok {
 			return
 		}
 		base := ScreenBroadcastBase(storedRoom.ID, secret)
 		path := ScreenBroadcastPath(storedRoom.ID, secret, request.MemberID)
-		url, publishBridge := relay.SubscribeURL(), ""
-		// Asking for the token comes before the screen starts, so it only
-		// looks at a grant; starting is what spends it.
-		publish := authorizer.AuthorizeStage(storedRoom, request.MemberID, request.Capability, room.StageScreen, false)
-		if publish && request.Publish {
+		url, publishBridge := watchURL(relay), ""
+		if writing {
 			url = relay.PublishURL()
-			publishBridge = publishBridgeURL(cfg, relay, base, path)
+			publishBridge = publishBridgeURL(cfg, relay, base, path, request.MemberID)
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"url":           url,
 			"base":          base,
 			"path":          path,
 			"publish":       publish,
-			"bridge":        bridgeURL(cfg, relay, base),
+			"bridge":        bridgeURL(cfg, relay, base, request.MemberID),
 			"publishBridge": publishBridge,
 			"epoch":         relay.Epoch,
 		})
