@@ -107,6 +107,7 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 	counted := r.Group("/api", countRoutes(options.usage))
 	RegisterRoomRoutes(counted, store, cfg, roomReaders)
 	waiter := newPlaylistWaiter()
+	waiter.behindEdge = cfg.BehindCloudflare
 	RegisterMediaRoutes(r, store, waiter)
 	options.clientMediaHooks.NotifyPlaylists = waiter.Notify
 	if hub != nil && options.clientMediaHooks.NotifyRoomMedia == nil {
