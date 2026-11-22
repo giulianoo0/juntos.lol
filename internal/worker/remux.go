@@ -202,10 +202,6 @@ func (o *RemuxOrchestrator) Start(ctx context.Context, sessionID, jobID string, 
 	} else if job.State != JobServing || job.FileIndex == nil {
 		return nil, ErrNotListed
 	}
-	if job.RoomID != req.RoomID {
-		job.RoomID = req.RoomID
-		_ = o.Service.Registry.SaveJob(ctx, job, o.Service.JobTTL)
-	}
 	storedRoom, err := o.Store.Get(ctx, req.RoomID)
 	if errors.Is(err, room.ErrNotFound) {
 		return nil, ErrRemuxRoomState
@@ -230,6 +226,11 @@ func (o *RemuxOrchestrator) Start(ctx context.Context, sessionID, jobID string, 
 		}
 	default:
 		return nil, ErrRemuxDenied
+	}
+	if job.RoomID != req.RoomID {
+		if err := o.Service.Registry.MoveJobRoom(ctx, job, req.RoomID, o.Service.JobTTL); err != nil {
+			return nil, err
+		}
 	}
 
 	defer o.lockRoom(req.RoomID)()

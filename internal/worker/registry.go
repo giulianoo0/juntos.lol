@@ -324,6 +324,16 @@ func (r *Registry) SaveJob(ctx context.Context, job *JobRecord, ttl time.Duratio
 	return err
 }
 
+// MoveJobRoom names the room a job feeds, leaving the one it fed before so
+// that room's end no longer releases it.
+func (r *Registry) MoveJobRoom(ctx context.Context, job *JobRecord, roomID string, ttl time.Duration) error {
+	if job.RoomID != "" && job.RoomID != roomID {
+		r.rdb.SRem(ctx, roomJobsKey(job.RoomID), job.ID)
+	}
+	job.RoomID = roomID
+	return r.SaveJob(ctx, job, ttl)
+}
+
 // LoadJob reads a job, nil when unknown.
 func (r *Registry) LoadJob(ctx context.Context, id string) (*JobRecord, error) {
 	raw, err := r.rdb.Get(ctx, jobKey(id)).Bytes()

@@ -63,3 +63,14 @@ func TestChargeOnlyMarksTorrentsAJobAskedFor(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"charged:w_1:" + mine}, keys)
 }
+
+func TestAJobsSelectsAndRenewalsAreRateLimited(t *testing.T) {
+	registry := NewRegistry(newRedisClient(t), NewMemoryEnrollments())
+	service := &Service{Registry: registry}
+	ctx := t.Context()
+	for i := 0; i < renewsPerMinute; i++ {
+		require.NoError(t, service.spendJobRate(ctx, "j1", "renew", renewsPerMinute))
+	}
+	require.ErrorIs(t, service.spendJobRate(ctx, "j1", "renew", renewsPerMinute), ErrJobRate)
+	require.NoError(t, service.spendJobRate(ctx, "j2", "renew", renewsPerMinute), "per job")
+}
