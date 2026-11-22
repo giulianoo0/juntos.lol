@@ -26,7 +26,8 @@ func TestServerSendsHSTSAndAPolicyToLearnFrom(t *testing.T) {
 
 	tv := httptest.NewRecorder()
 	server.ServeHTTP(tv, httptest.NewRequest(http.MethodGet, "/tv", nil))
-	require.Equal(t, tvShellAncestors, tv.Header().Get("Content-Security-Policy"), "só a casca da TV emoldura /tv")
+	require.Empty(t, tv.Header().Get("Content-Security-Policy"), "a casca da Samsung emoldura /tv")
+	require.Empty(t, tv.Header().Get("X-Frame-Options"))
 	require.Empty(t, tv.Header().Get("Content-Security-Policy-Report-Only"))
 }
 

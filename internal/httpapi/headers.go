@@ -15,13 +15,10 @@ import (
 )
 
 const (
-	hsts = "max-age=31536000; includeSubDomains"
-	// tvShellAncestors are who may frame /tv: the Samsung app's local shell,
-	// a packaged widget served from file: (app: on older Tizen).
-	tvShellAncestors = "frame-ancestors 'self' file: app:"
-	cspReportPath    = "/api/csp-report"
-	maxCSPReport     = 8 << 10
-	cspReportsPerIP  = 30
+	hsts            = "max-age=31536000; includeSubDomains"
+	cspReportPath   = "/api/csp-report"
+	maxCSPReport    = 8 << 10
+	cspReportsPerIP = 30
 )
 
 // contentPolicy is the page's Content-Security-Policy, sent as Report-Only
@@ -73,11 +70,11 @@ func privacyHeaders(cfg config.Config) gin.HandlerFunc {
 		if secure {
 			c.Header("Strict-Transport-Security", hsts)
 		}
-		// Report-Only cannot carry frame-ancestors, so the framing rule is
-		// enforced on its own.
-		if isTVPage(path) {
-			c.Header("Content-Security-Policy", tvShellAncestors)
-		} else {
+		// The Samsung app frames /tv from its packaged shell, whose origin
+		// differs between Tizen versions: that page stays frameable.
+		if !isTVPage(path) {
+			// Report-Only cannot carry frame-ancestors, so the framing rule is
+			// enforced on its own.
 			c.Header("X-Frame-Options", "DENY")
 			c.Header("Content-Security-Policy", "frame-ancestors 'none'")
 		}
