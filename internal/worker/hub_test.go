@@ -245,3 +245,22 @@ func TestAHelloLargerThanAHelloIsCutOff(t *testing.T) {
 	_, _, err := w.conn.ReadMessage()
 	require.Error(t, err)
 }
+
+func TestAOneShotTokenEnrollsOnceAndTheSharedSecretCanBeTurnedOff(t *testing.T) {
+	hub, registry, url := newHubServer(t, "s3cret")
+	hub.NoSharedSecret = true
+	token, hash := NewEnrollmentToken()
+	require.NoError(t, registry.enrollments.AddToken(t0ctx(), hash, time.Now().Add(time.Hour)))
+
+	first := dialWorker(t, url)
+	require.NoError(t, first.conn.WriteJSON(first.hello("", token)))
+	require.Equal(t, "welcome", first.read(t)["type"])
+
+	again := dialWorker(t, url)
+	require.NoError(t, again.conn.WriteJSON(again.hello("", token)))
+	require.Equal(t, "enrollment_refused", again.read(t)["error"])
+
+	shared := dialWorker(t, url)
+	require.NoError(t, shared.conn.WriteJSON(shared.hello("", "s3cret")))
+	require.Equal(t, "enrollment_refused", shared.read(t)["error"])
+}

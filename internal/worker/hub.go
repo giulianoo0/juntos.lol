@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,8 @@ import (
 )
 
 // The control plane's server end. Workers dial in over WSS; the first frame
-// is a hello that either enrolls (one-shot secret) or proves the worker's key.
+// is a hello that either enrolls (a one-shot token, or the fleet's shared
+// secret while that is allowed) or proves the worker's key.
 // From then on the link carries heartbeats up and signed jobs down.
 
 const (
@@ -77,12 +79,15 @@ type link struct {
 // Hub accepts worker links and routes jobs to them.
 type Hub struct {
 	// Bases is what a worker may name as its public base.
-	Bases    BasePolicy
-	registry *Registry
-	signer   *Signer
-	secret   string
-	upgrader websocket.Upgrader
-	onBeat   func(workerID string, hb Heartbeat)
+	Bases BasePolicy
+	// NoSharedSecret turns the shared secret away as an enrollment token,
+	// leaving only one-shot tokens; enrolled workers are not affected.
+	NoSharedSecret bool
+	registry       *Registry
+	signer         *Signer
+	secret         string
+	upgrader       websocket.Upgrader
+	onBeat         func(workerID string, hb Heartbeat)
 
 	waiting     sync.Mutex
 	unadmitted  map[string]int
@@ -244,10 +249,14 @@ func (h *Hub) admit(ctx context.Context, hi hello) (string, error) {
 		return "", err
 	}
 	if hi.WorkerID == "" {
-		if hi.EnrollmentToken == "" || subtle.ConstantTimeCompare([]byte(hi.EnrollmentToken), []byte(h.secret)) != 1 {
+		id := "w_" + randomID(6)
+		ok, err := h.enrollmentAllowed(ctx, hi.EnrollmentToken, id)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
 			return "", errors.New("enrollment_refused")
 		}
-		id := "w_" + randomID(6)
 		if err := h.registry.Enroll(ctx, id, hi.PubKey, hi.PublicBase); err != nil {
 			return "", err
 		}
@@ -262,6 +271,18 @@ func (h *Hub) admit(ctx context.Context, hi hello) (string, error) {
 		return "", errors.New("unknown_worker")
 	}
 	return hi.WorkerID, nil
+}
+
+// enrollmentAllowed spends a one-shot token on id, or accepts the shared
+// secret unless that was turned off.
+func (h *Hub) enrollmentAllowed(ctx context.Context, token, id string) (bool, error) {
+	if strings.HasPrefix(token, EnrollmentTokenPrefix) {
+		return h.registry.enrollments.SpendToken(ctx, HashEnrollmentToken(token), id)
+	}
+	if h.NoSharedSecret || token == "" {
+		return false, nil
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(h.secret)) == 1, nil
 }
 
 // digestBeats hands each heartbeat to the callback off the read loop: the
