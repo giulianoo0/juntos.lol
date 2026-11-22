@@ -101,7 +101,8 @@ func main() {
 	workerHub := worker.NewHub(registry, signer, cfg.WorkerEnrollmentSecret)
 	workerHub.NoSharedSecret = !cfg.WorkerSharedSecretEnroll
 	workerHub.Bases = worker.BasePolicy{AllowPrivate: cfg.WorkerAllowPrivateBase, Allow: cfg.WorkerBaseAllowCIDRs}
-	quota := httpapi.NewQuota(rdb, cfg.TorrentDispatchPerHour, cfg.TorrentConcurrentJobs, cfg.TorrentBytesPerDayGB<<30)
+	quota := httpapi.NewQuota(rdb, cfg.TorrentDispatchPerHour, cfg.TorrentConcurrentJobs, cfg.TorrentBytesPerDayGB<<30).
+		WithClientLimits(cfg.TorrentIPDispatchPerHour, cfg.TorrentIPConcurrentJobs)
 	torrents := &worker.Service{
 		Registry:  registry,
 		Hub:       workerHub,

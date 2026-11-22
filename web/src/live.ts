@@ -7,6 +7,7 @@
  */
 import { JLOCAL_ORIGIN, getJLocalSnapshot } from './jlocal/status'
 import { jlocalToolsStatus } from './jlocal/youtube'
+import { withHuman } from './human'
 import { fetchScreenRelay } from './screenshare'
 import { YoutubeError, canonicalYoutubeUrl, youtubeVideoId } from './youtube'
 
@@ -43,7 +44,7 @@ function withTimeout(ms: number): AbortSignal {
 async function askServer(roomId: string, auth: LiveAuth, source: LiveSource, producer: LiveProducer): Promise<LiveStartResponse> {
   const videoId = youtubeVideoId(source.url)
   if (!videoId) throw new YoutubeError('invalid')
-  const response = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/live`, {
+  const send = () => fetch(`/api/rooms/${encodeURIComponent(roomId)}/live`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -55,10 +56,13 @@ async function askServer(roomId: string, auth: LiveAuth, source: LiveSource, pro
       thumbnail: source.thumbnail ?? '',
     }),
   })
+  // A fleet live puts a worker to work and passes the human check for it.
+  const response = producer === 'fleet' ? await withHuman(send) : await send()
   const body = await response.json().catch(() => ({})) as Partial<LiveStartResponse> & { error?: string }
   if (!response.ok) {
     const code = body.error ?? ''
     if (code === 'live_disabled') throw new YoutubeError('no_workers')
+    if (response.status === 429) throw new YoutubeError('quota')
     throw new YoutubeError(code.startsWith('youtube_') || code === 'live_ended' ? code : 'failed', code || `status ${response.status}`)
   }
   if (typeof body.broadcast !== 'string') throw new YoutubeError('failed', 'live start without a broadcast')

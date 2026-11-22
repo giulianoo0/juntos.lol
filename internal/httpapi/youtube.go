@@ -93,6 +93,7 @@ func RegisterYoutubeRoutes(rg *gin.RouterGroup, cfg config.Config, access Torren
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "app_only"})
 		})
 	}
+	start = append(start, access.Human.Require())
 	if access.Quota != nil {
 		start = append(start, access.Quota.Dispatch())
 	}
@@ -115,7 +116,7 @@ func startYoutube(service *worker.Service) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_url"})
 			return
 		}
-		job, err := service.StartYoutube(c.Request.Context(), SessionID(c), CanonicalYoutubeURL(id))
+		job, err := service.StartYoutube(c.Request.Context(), JobOwner(c), CanonicalYoutubeURL(id))
 		if err != nil {
 			status, code := youtubeErrorStatus(err)
 			c.JSON(status, gin.H{"error": code})

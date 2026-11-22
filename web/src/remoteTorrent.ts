@@ -6,6 +6,7 @@
  * are. Reads then go straight to the worker over HTTPS Range; the server
  * is never in the byte path.
  */
+import { withHuman } from './human'
 import { isSubtitleFileName } from './subtitleFormats'
 import type { TorrentSession, TorrentSideFile, TorrentStats, TorrentVideoFile, WorkerGrant } from './torrent'
 
@@ -104,10 +105,12 @@ interface JobStatus {
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/torrents${path}`, {
+  const send = () => fetch(`/api/torrents${path}`, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   })
+  // Only starting a job puts a worker to work; the rest rides on the job.
+  const response = path === '' && init?.method === 'POST' ? await withHuman(send) : await send()
   if (!response.ok) {
     let code = ''
     let reason = ''

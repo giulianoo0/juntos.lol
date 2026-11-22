@@ -33,9 +33,39 @@ type Service struct {
 
 // QuotaCharger is the slice of the quota the service needs.
 type QuotaCharger interface {
-	AcquireJob(ctx context.Context, sid, jobID string, ttl time.Duration) (bool, error)
-	ReleaseJob(ctx context.Context, sid, jobID string) error
+	AcquireJob(ctx context.Context, owner Owner, jobID string, ttl time.Duration) (bool, error)
+	ReleaseJob(ctx context.Context, owner Owner, jobID string) error
 	AddBytes(ctx context.Context, sid string, n int64) error
+}
+
+// Owner is who a job counts against: the session that asked, and the
+// address (an IPv4, or an IPv6 /64) it asked from, since a session is free.
+type Owner struct {
+	Session string
+	Client  string
+}
+
+func (j *JobRecord) owner() Owner { return Owner{Session: j.SessionID, Client: j.Client} }
+
+// acquire counts a new job against its owner.
+func (s *Service) acquire(ctx context.Context, job *JobRecord) error {
+	if s.Quota == nil {
+		return nil
+	}
+	ok, err := s.Quota.AcquireJob(ctx, job.owner(), job.ID, s.JobTTL)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrQuotaJobs
+	}
+	return nil
+}
+
+func (s *Service) releaseQuota(ctx context.Context, job *JobRecord) {
+	if s.Quota != nil {
+		_ = s.Quota.ReleaseJob(ctx, job.owner(), job.ID)
+	}
 }
 
 var (
@@ -119,7 +149,7 @@ func (s *Service) ProbeList(infohash, audience string) []ProbeTarget {
 // Start registers an infohash for a session: blocklist, quota, placement,
 // then the lease job in the background; the listing arrives through Get.
 // `preferred` is the page's own ranking from its probes and wins when it fits.
-func (s *Service) Start(ctx context.Context, sessionID, infohash, name string, trackers, preferred []string) (*JobRecord, error) {
+func (s *Service) Start(ctx context.Context, owner Owner, infohash, name string, trackers, preferred []string) (*JobRecord, error) {
 	if s.Blocklist.Rejects(infohash, name) {
 		return nil, ErrBlocked
 	}
@@ -140,7 +170,8 @@ func (s *Service) Start(ctx context.Context, sessionID, infohash, name string, t
 	}
 	job := &JobRecord{
 		ID:         "j_" + randomID(8),
-		SessionID:  sessionID,
+		SessionID:  owner.Session,
+		Client:     owner.Client,
 		Infohash:   infohash,
 		WorkerID:   worker.ID,
 		LeaseID:    "l_" + randomID(8),
@@ -148,19 +179,11 @@ func (s *Service) Start(ctx context.Context, sessionID, infohash, name string, t
 		CreatedAt:  time.Now(),
 		LastSeenAt: time.Now(),
 	}
-	if s.Quota != nil {
-		ok, err := s.Quota.AcquireJob(ctx, sessionID, job.ID, s.JobTTL)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, ErrQuotaJobs
-		}
+	if err := s.acquire(ctx, job); err != nil {
+		return nil, err
 	}
 	if err := s.Registry.SaveJob(ctx, job, s.JobTTL); err != nil {
-		if s.Quota != nil {
-			_ = s.Quota.ReleaseJob(ctx, sessionID, job.ID)
-		}
+		s.releaseQuota(ctx, job)
 		return nil, err
 	}
 	go s.resolve(*job, trackers)
@@ -204,8 +227,8 @@ func (s *Service) resolve(job JobRecord, trackers []string) {
 	} else {
 		s.Usage.Add(usage.Metrics{"torrents_failed": 1})
 	}
-	if current.State == JobFailed && s.Quota != nil {
-		_ = s.Quota.ReleaseJob(ctx, current.SessionID, current.ID)
+	if current.State == JobFailed {
+		s.releaseQuota(ctx, current)
 	}
 	_ = s.Registry.SaveJob(ctx, current, s.JobTTL)
 }
@@ -279,7 +302,7 @@ func (s *Service) placeYoutube(now time.Time) (Worker, error) {
 
 // StartYoutube registers a link for a session: quota, placement, then the
 // resolve job in the background; the summary arrives through Get.
-func (s *Service) StartYoutube(ctx context.Context, sessionID, url string) (*JobRecord, error) {
+func (s *Service) StartYoutube(ctx context.Context, owner Owner, url string) (*JobRecord, error) {
 	if s.Hub == nil || !s.Hub.Enabled() {
 		return nil, ErrDisabled
 	}
@@ -289,7 +312,8 @@ func (s *Service) StartYoutube(ctx context.Context, sessionID, url string) (*Job
 	}
 	job := &JobRecord{
 		ID:         "y_" + randomID(8),
-		SessionID:  sessionID,
+		SessionID:  owner.Session,
+		Client:     owner.Client,
 		Kind:       JobKindYoutube,
 		URL:        url,
 		WorkerID:   worker.ID,
@@ -297,19 +321,11 @@ func (s *Service) StartYoutube(ctx context.Context, sessionID, url string) (*Job
 		CreatedAt:  time.Now(),
 		LastSeenAt: time.Now(),
 	}
-	if s.Quota != nil {
-		ok, err := s.Quota.AcquireJob(ctx, sessionID, job.ID, s.JobTTL)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, ErrQuotaJobs
-		}
+	if err := s.acquire(ctx, job); err != nil {
+		return nil, err
 	}
 	if err := s.Registry.SaveJob(ctx, job, s.JobTTL); err != nil {
-		if s.Quota != nil {
-			_ = s.Quota.ReleaseJob(ctx, sessionID, job.ID)
-		}
+		s.releaseQuota(ctx, job)
 		return nil, err
 	}
 	go s.resolveYoutube(*job)
@@ -345,8 +361,8 @@ func (s *Service) resolveYoutube(job JobRecord) {
 	} else {
 		s.Usage.Add(usage.Metrics{"youtube_failed": 1})
 	}
-	if current.State == JobFailed && s.Quota != nil {
-		_ = s.Quota.ReleaseJob(ctx, current.SessionID, current.ID)
+	if current.State == JobFailed {
+		s.releaseQuota(ctx, current)
 	}
 	_ = s.Registry.SaveJob(ctx, current, s.JobTTL)
 }
@@ -550,9 +566,7 @@ func (s *Service) release(ctx context.Context, job *JobRecord) {
 	} else if job.Kind != JobKindYoutube {
 		_ = s.Hub.Send(Job{Kind: "release", JobID: "r_" + randomID(6), WorkerID: job.WorkerID, Infohash: job.Infohash, LeaseID: job.LeaseID})
 	}
-	if s.Quota != nil {
-		_ = s.Quota.ReleaseJob(ctx, job.SessionID, job.ID)
-	}
+	s.releaseQuota(ctx, job)
 	_ = s.Registry.DeleteJob(ctx, job)
 }
 
@@ -616,9 +630,7 @@ func (s *Service) Sweep(ctx context.Context, idle time.Duration) {
 				s.OnLive(job.RoomID, job.WorkerID, remux.LiveState{State: "failed", Code: "worker_gone"})
 			}
 			_ = s.Registry.SaveJob(ctx, job, s.JobTTL)
-			if s.Quota != nil {
-				_ = s.Quota.ReleaseJob(ctx, job.SessionID, job.ID)
-			}
+			s.releaseQuota(ctx, job)
 		}
 	}
 }
@@ -772,7 +784,7 @@ func (s *Service) placeLive(now time.Time) (Worker, error) {
 // StartLive puts a room's live on a worker: placement, then the liveStart
 // job, whose refusal is the caller's error. The job lives as long as the
 // worker reports the live; releasing it stops the live.
-func (s *Service) StartLive(ctx context.Context, roomID, url, relay, broadcast string) (*JobRecord, error) {
+func (s *Service) StartLive(ctx context.Context, owner Owner, roomID, url, relay, broadcast string) (*JobRecord, error) {
 	if s.Hub == nil || !s.Hub.Enabled() {
 		return nil, ErrDisabled
 	}
@@ -782,6 +794,8 @@ func (s *Service) StartLive(ctx context.Context, roomID, url, relay, broadcast s
 	}
 	job := &JobRecord{
 		ID:         "l_" + randomID(8),
+		SessionID:  owner.Session,
+		Client:     owner.Client,
 		RoomID:     roomID,
 		Kind:       JobKindLive,
 		URL:        url,
@@ -790,7 +804,11 @@ func (s *Service) StartLive(ctx context.Context, roomID, url, relay, broadcast s
 		CreatedAt:  time.Now(),
 		LastSeenAt: time.Now(),
 	}
+	if err := s.acquire(ctx, job); err != nil {
+		return nil, err
+	}
 	if err := s.Registry.SaveJob(ctx, job, s.JobTTL); err != nil {
+		s.releaseQuota(ctx, job)
 		return nil, err
 	}
 	result, err := s.Hub.Dispatch(ctx, Job{
@@ -803,9 +821,11 @@ func (s *Service) StartLive(ctx context.Context, roomID, url, relay, broadcast s
 	}, 30*time.Second)
 	switch {
 	case err != nil:
+		s.releaseQuota(ctx, job)
 		_ = s.Registry.DeleteJob(ctx, job)
 		return nil, errors.New(mapDispatchError(err))
 	case !result.OK:
+		s.releaseQuota(ctx, job)
 		_ = s.Registry.DeleteJob(ctx, job)
 		switch result.Error {
 		case "live_busy":
@@ -818,6 +838,21 @@ func (s *Service) StartLive(ctx context.Context, roomID, url, relay, broadcast s
 	}
 	s.Usage.Add(usage.Metrics{"lives": 1})
 	return job, nil
+}
+
+// LiveOwner answers who the room's fleet live counts against, so moving it
+// to another relay keeps it on the same budget.
+func (s *Service) LiveOwner(ctx context.Context, roomID string) Owner {
+	ids, err := s.Registry.JobsForRoom(ctx, roomID)
+	if err != nil {
+		return Owner{}
+	}
+	for _, id := range ids {
+		if job, err := s.Registry.LoadJob(ctx, id); err == nil && job != nil && job.Kind == JobKindLive {
+			return job.owner()
+		}
+	}
+	return Owner{}
 }
 
 // ObserveLives reads the lives a heartbeat carries: each keeps its job

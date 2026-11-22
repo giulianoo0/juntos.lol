@@ -134,9 +134,10 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 	RegisterSourceRoute(counted, store, cfg, authorizer, options.sourceHooks)
 	RegisterLocalSubtitlesRoute(r.Group("/api"), store, cfg, authorizer, options.subtitlePublisher, onSubsStored)
 	RegisterClientMediaRoutes(r.Group("/api"), store, cfg, options.clientMediaBucket, options.clientMediaHooks)
+	options.torrentAccess.Human = human
 	RegisterTorrentRoutes(r.Group("/api"), cfg, options.torrentAccess)
 	RegisterYoutubeRoutes(r.Group("/api"), cfg, options.torrentAccess)
-	RegisterLiveRoutes(r.Group("/api"), store, cfg, relays, authorizer, options.sourceHooks, options.torrentAccess.Service)
+	RegisterLiveRoutes(r.Group("/api"), store, cfg, relays, authorizer, options.sourceHooks, options.torrentAccess)
 	if hub != nil {
 		RegisterJoinRoutes(r.Group("/api"), store, cfg, hub, hub, hub.NotifyRoomUpdated)
 		roomGate := human.Require()
