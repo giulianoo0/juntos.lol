@@ -141,3 +141,48 @@ func TestServeBundleCarriesTheMasterAndItsPlaylists(t *testing.T) {
 	mediaEngine(store).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/media/r1/bundle?master=../x.m3u8", nil))
 	require.Equal(t, http.StatusNotFound, w.Code)
 }
+
+func TestOneAddressHoldsOnlySoManyBlockingReloads(t *testing.T) {
+	previous := blockingReloadsPerIP
+	blockingReloadsPerIP = 1
+	t.Cleanup(func() { blockingReloadsPerIP = previous })
+	store := newTestStore(t)
+	addMediaTestRoom(t, store, "r1")
+	require.NoError(t, store.SetPlaylists(t.Context(), "r1", map[string]string{"client_stream_1.m3u8": livePlaylist}))
+	waiter := newPlaylistWaiter()
+	e := gin.New()
+	RegisterMediaRoutes(e, store, waiter)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/r1/hls/client_stream_1.m3u8?_HLS_msn=2", nil))
+	}()
+	require.Eventually(t, func() bool {
+		waiter.mu.Lock()
+		defer waiter.mu.Unlock()
+		return len(waiter.held) == 1
+	}, time.Second, 10*time.Millisecond)
+
+	started := time.Now()
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/media/r1/hls/client_stream_1.m3u8?_HLS_msn=2", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Less(t, time.Since(started), time.Second, "past the limit the playlist comes back at once")
+
+	other := httptest.NewRequest(http.MethodGet, "/media/r1/hls/client_stream_1.m3u8?_HLS_msn=2", nil)
+	other.RemoteAddr = "198.51.100.4:5000"
+	held := make(chan struct{})
+	go func() { e.ServeHTTP(httptest.NewRecorder(), other); close(held) }()
+	select {
+	case <-held:
+		t.Fatal("another address is still held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	grown := livePlaylist + "#EXTINF:4.0,\ncs_1_3.m4s\n"
+	require.NoError(t, store.SetPlaylists(t.Context(), "r1", map[string]string{"client_stream_1.m3u8": grown}))
+	waiter.Notify("r1")
+	<-held
+	wg.Wait()
+}

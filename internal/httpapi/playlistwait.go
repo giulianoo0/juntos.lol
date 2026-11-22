@@ -12,16 +12,46 @@ import (
 // next publish; it only matters for a host that went quiet.
 const blockingReloadMax = 10 * time.Second
 
+// blockingReloadsPerIP bounds the requests one subscriber keeps held at
+// once: a player holds one per rendition it follows, a household a handful
+// of players. Past it a request is answered at once with what there is.
+// A variable so tests can shrink it.
+var blockingReloadsPerIP = 16
+
 // playlistWaiter holds a CAN-BLOCK-RELOAD request until the publish that grows
 // the playlist to the sequence number the player asked for: one channel per
 // room, closed and replaced on every publish.
 type playlistWaiter struct {
 	mu    sync.Mutex
 	rooms map[string]chan struct{}
+	held  map[string]int
+	// behindEdge is how the client's address is read; see requestIP.
+	behindEdge bool
 }
 
 func newPlaylistWaiter() *playlistWaiter {
-	return &playlistWaiter{rooms: make(map[string]chan struct{})}
+	return &playlistWaiter{rooms: make(map[string]chan struct{}), held: make(map[string]int)}
+}
+
+// hold takes one of the held requests subscriber may have, and the release
+// that gives it back, or reports there is none left.
+func (w *playlistWaiter) hold(subscriber string) (func(), bool) {
+	if w == nil {
+		return nil, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.held[subscriber] >= blockingReloadsPerIP {
+		return nil, false
+	}
+	w.held[subscriber]++
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.held[subscriber]--; w.held[subscriber] <= 0 {
+			delete(w.held, subscriber)
+		}
+	}, true
 }
 
 // channel is what the next publish of this room closes.

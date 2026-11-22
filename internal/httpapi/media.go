@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/giulianoo0/ss/internal/clientip"
 	"github.com/giulianoo0/ss/internal/media"
 	"github.com/giulianoo0/ss/internal/room"
 )
@@ -155,32 +156,48 @@ func servePlaylist(store *room.Store, waiter *playlistWaiter) gin.HandlerFunc {
 			return
 		}
 		if wanted, ok := requestedSequence(c.Request.URL.RawQuery); ok {
-			deadline := time.Now().Add(blockingReloadMax)
-			for {
-				reach, ended := playlistReach(playlist)
-				if ended || wanted <= reach {
-					break
-				}
-				if !waiter.wait(c.Request.Context(), published, deadline) {
-					if c.Request.Context().Err() != nil {
-						return
-					}
-					break
-				}
-				published = waiter.channel(roomID)
-				next, err := store.Playlist(c.Request.Context(), roomID, name)
-				if err != nil {
-					break
-				}
-				playlist = next
-			}
+			waitPlaylist(c, store, waiter, roomID, name, wanted, published, &playlist)
 		}
 		playlist = withBlockingReload(playlist)
+		if c.Request.Context().Err() != nil {
+			return
+		}
 
 		c.Header("Content-Type", "application/vnd.apple.mpegurl")
 		c.Header("Cache-Control", "no-store")
 		c.Header("Vary", "Accept-Encoding")
 		writePlaylist(c, playlist)
+	}
+}
+
+// waitPlaylist holds a blocking reload until the playlist reaches wanted,
+// the deadline passes or the client goes, leaving the newest playlist read.
+// A subscriber past its held requests is not held at all.
+func waitPlaylist(c *gin.Context, store *room.Store, waiter *playlistWaiter, roomID, name string, wanted int64,
+	published chan struct{}, playlist *string) {
+	if reach, ended := playlistReach(*playlist); waiter == nil || ended || wanted <= reach {
+		return
+	}
+	release, ok := waiter.hold(clientip.Subscriber(requestIP(c.Request, waiter.behindEdge)))
+	if !ok {
+		return
+	}
+	defer release()
+	deadline := time.Now().Add(blockingReloadMax)
+	for {
+		reach, ended := playlistReach(*playlist)
+		if ended || wanted <= reach {
+			return
+		}
+		if !waiter.wait(c.Request.Context(), published, deadline) {
+			return
+		}
+		published = waiter.channel(roomID)
+		next, err := store.Playlist(c.Request.Context(), roomID, name)
+		if err != nil {
+			return
+		}
+		*playlist = next
 	}
 }
 
