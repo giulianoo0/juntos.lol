@@ -160,6 +160,7 @@ export function isScreenShareCancelled(error: unknown): boolean {
 
 /** Where a member reaches the room's screens: the relay with their token, and the paths. */
 export interface ScreenRelay {
+  /** Empty while nobody publishes in the room: it has no relay yet, and nothing to watch. */
   url: string
   /**
    * The WebSocket way onto the same broadcasts, for WebKit and for a network
@@ -176,6 +177,8 @@ export interface ScreenRelay {
   publish: boolean
   /** Whether members other than the host may publish right now. */
   open: boolean
+  /** Asks again, the same way: a fresh bridge ticket for a connection that outlives one. */
+  refresh?: () => Promise<ScreenRelay>
 }
 
 /** One member's broadcast path under a room's base. */
@@ -190,7 +193,14 @@ export async function fetchScreenRelay(roomId: string, memberId: string, capabil
     body: JSON.stringify({ memberId, capability, publish }),
   })
   if (!response.ok) throw await relayRefusal(response, 'screenshare_disabled')
-  return await response.json() as ScreenRelay
+  const relay = await response.json() as ScreenRelay
+  relay.refresh = () => fetchScreenRelay(roomId, memberId, capability, publish)
+  return relay
+}
+
+function renewPublishBridge(relay: ScreenRelay): (() => Promise<string | undefined>) | undefined {
+  const refresh = relay.refresh
+  return refresh ? () => refresh().then((next) => next.publishBridge) : undefined
 }
 
 /** Puts this member on, or takes them off, the room's list of live screens. */
@@ -322,7 +332,7 @@ export async function publishScreen(relay: ScreenRelay, stream: MediaStream, qua
   const [audioTrack] = stream.getAudioTracks()
   if (!videoTrack) throw new Error('screen stream has no video track')
 
-  const connection = relayConnection(Net, relay.url, relay.publishBridge)
+  const connection = relayConnection(Net, relay.url, relay.publishBridge, renewPublishBridge(relay))
   // Our own signals stand behind the encoders' inputs, so a switch mid-share is one `set`.
   const videoSource = new Signals.Signal<Publish.Video.Source | undefined>(videoTrack as Publish.Video.Source)
   const audioSource = new Signals.Signal<Publish.Audio.Source | undefined>(audioTrack ? { track: audioTrack as Publish.Audio.StreamTrack, kind: 'music' } : undefined)
@@ -705,7 +715,7 @@ function probeCodec(source: EncodedSource): Promise<string> {
 export async function publishEncodedScreen(relay: ScreenRelay, initial: EncodedSource, audioTrack?: MediaStreamTrack): Promise<ScreenPublisher> {
   const [Publish, Hang] = await Promise.all([import('@moq/publish'), import('@moq/hang/container')])
   const { Net, Signals } = Publish
-  const connection = relayConnection(Net, relay.url, relay.publishBridge)
+  const connection = relayConnection(Net, relay.url, relay.publishBridge, renewPublishBridge(relay))
   const source = new Signals.Signal<EncodedSource>(initial)
   const display = new Signals.Signal<{ width: number; height: number } | undefined>({ width: initial.width, height: initial.height })
   const broadcast = new Publish.Broadcast({ connection: connection.established, enabled: true, name: Net.Path.from(relay.path), display })

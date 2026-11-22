@@ -63,7 +63,7 @@ export function LiveStage({ roomId, memberId, capability, broadcast, relayEpoch 
   useEffect(() => {
     const relay = relayRef.current
     const canvas = canvasRef.current
-    if (!relay || !canvas) return
+    if (!relay?.url || !canvas) return
     let closed = false
     let unsubscribe: (() => void) | undefined
     let retry: ReturnType<typeof setTimeout> | null = null

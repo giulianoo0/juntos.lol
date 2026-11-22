@@ -14,13 +14,16 @@ import (
 type callTokenRequest struct {
 	MemberID   string `json:"memberId"`
 	Capability string `json:"capability"`
+	// Publish asks for the publish token, which a member gets once they
+	// switch a camera or a microphone on; watching needs only the other.
+	Publish bool `json:"publish"`
 }
 
 // RegisterCallRoutes mounts the relay handout for cameras and microphones.
 // Every member may publish their own camera and voice, so unlike a screen the
-// publish token goes to anyone in the room; it opens only the room's relay,
-// and the path under the room's secret base is what keeps one member's
-// broadcast theirs.
+// publish token goes to any member who asks for it to go on the call; it
+// opens only the room's relay, and the path under the room's secret base is
+// what keeps one member's broadcast theirs. Only that ask makes the relay.
 func RegisterCallRoutes(rg *gin.RouterGroup, store *room.Store, cfg config.Config, relays *moqrelay.Rooms, authorizer memberAuthorizer) {
 	rg.POST("/rooms/:id/call/token", callToken(store, cfg, relays, authorizer))
 }
@@ -59,20 +62,23 @@ func callToken(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, aut
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			return
 		}
-		relay, ok := roomRelay(c, relays, roomID)
+		relay, _, ok := lookRelay(c, relays, roomID, request.Publish)
 		if !ok {
 			return
 		}
 		base := ScreenBroadcastBase(roomID, secret)
 		path := CallBroadcastPath(roomID, secret, request.MemberID)
-		c.JSON(http.StatusOK, gin.H{
-			"url":           relay.SubscribeURL(),
-			"publishUrl":    relay.PublishURL(),
-			"base":          base,
-			"path":          path,
-			"bridge":        bridgeURL(cfg, relay, base),
-			"publishBridge": publishBridgeURL(cfg, relay, base, path),
-			"epoch":         relay.Epoch,
-		})
+		answer := gin.H{
+			"url":    watchURL(relay),
+			"base":   base,
+			"path":   path,
+			"bridge": bridgeURL(cfg, relay, base, request.MemberID),
+			"epoch":  relay.Epoch,
+		}
+		if request.Publish {
+			answer["publishUrl"] = relay.PublishURL()
+			answer["publishBridge"] = publishBridgeURL(cfg, relay, base, path, request.MemberID)
+		}
+		c.JSON(http.StatusOK, answer)
 	}
 }

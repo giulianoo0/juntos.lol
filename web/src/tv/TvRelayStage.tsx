@@ -49,7 +49,7 @@ export function TvRelayStage({ roomId, memberId, capability, relayEpoch = 0, sou
   const live = source.kind === 'live'
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!relay || !canvas || !path) return
+    if (!relay?.url || !canvas || !path) return
     let closed = false
     let unsubscribe: (() => void) | undefined
     let retry: ReturnType<typeof setTimeout> | null = null

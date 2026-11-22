@@ -37,11 +37,62 @@ export function relayPublishSupported(): boolean {
  * names one. The relay itself never answers a WebSocket, so without a bridge
  * there is nothing to race.
  */
-export function relayConnection(net: Net, url: string, bridge?: string): Publish.Net.Connection.Reload {
+export function relayConnection(net: Net, url: string, bridge?: string, renew?: RenewBridge): Publish.Net.Connection.Reload {
   const websocket = bridge
     ? { enabled: true, url: new URL(bridge, location.href), delay: BRIDGE_HEADSTART_MS }
     : { enabled: false }
-  return new net.Connection.Reload({ url: new URL(url), enabled: true, websocket, delay: RELAY_RETRY })
+  const connection = new net.Connection.Reload({ url: new URL(url), enabled: true, websocket, delay: RELAY_RETRY })
+  if (bridge) keepBridgeTicket(connection, websocket, renew)
+  return connection
+}
+
+/** Asks the server again for the bridge URL this connection uses. */
+export type RenewBridge = () => Promise<string | undefined>
+
+/** A bridge ticket lasts an hour and the bridge closes the session when it ends: a new one is asked for this long before. */
+const BRIDGE_RENEW_AHEAD_MS = 10 * 60_000
+const BRIDGE_RENEW_RETRY_MS = 60_000
+
+/** When the ticket in a bridge URL stops opening sessions, in ms; null when it says nothing readable. */
+export function bridgeTicketExpiry(bridge: URL): number | null {
+  const [payload] = (bridge.searchParams.get('t') ?? '').split('.')
+  try {
+    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    const expiry = (JSON.parse(json) as { e?: unknown }).e
+    return typeof expiry === 'number' ? expiry * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+function renewIn(bridge: URL | undefined): number {
+  const expiry = bridge ? bridgeTicketExpiry(bridge) : null
+  return expiry === null ? BRIDGE_RENEW_RETRY_MS : Math.max(0, expiry - Date.now() - BRIDGE_RENEW_AHEAD_MS)
+}
+
+/**
+ * Keeps a fresh ticket in the bridge URL the next reconnect will dial. The
+ * session on the old one runs on until the bridge ends it at the ticket's
+ * expiry, and the reconnect that follows already carries the new ticket.
+ */
+function keepBridgeTicket(connection: Publish.Net.Connection.Reload, websocket: { url?: URL }, renew?: RenewBridge): void {
+  if (!renew) return
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const tick = (wait: number) => {
+    timer = setTimeout(() => {
+      renew().then((next) => {
+        if (stopped) return
+        if (next) websocket.url = new URL(next, location.href)
+        tick(Math.max(renewIn(websocket.url), BRIDGE_RENEW_RETRY_MS))
+      }, () => { if (!stopped) tick(BRIDGE_RENEW_RETRY_MS) })
+    }, wait)
+  }
+  tick(renewIn(websocket.url))
+  void connection.closed.catch(() => undefined).finally(() => {
+    stopped = true
+    if (timer !== null) clearTimeout(timer)
+  })
 }
 
 /**
@@ -56,12 +107,17 @@ export function relayConnection(net: Net, url: string, bridge?: string): Publish
  * bridge starting late: a network that drops UDP never answers QUIC, and
  * without the bridge that viewer would sit on "connecting" in every browser.
  */
-export function watchConnection(net: Net, relay: { url: string; bridge?: string }): Publish.Net.Connection.Reload {
+export function watchConnection(net: Net, relay: { url: string; bridge?: string; refresh?: () => Promise<{ bridge?: string }> }): Publish.Net.Connection.Reload {
+  const refresh = relay.refresh
+  const renew = refresh ? () => refresh().then((next) => next.bridge) : undefined
   if (relay.bridge && (isWebKit() || !net.Connection.isWebTransportSupported())) {
     const bridge = new URL(relay.bridge, location.href)
-    return new net.Connection.Reload({ url: bridge, enabled: true, websocket: { enabled: true, delay: 0 }, delay: RELAY_RETRY })
+    const websocket = { enabled: true, delay: 0, url: bridge }
+    const connection = new net.Connection.Reload({ url: bridge, enabled: true, websocket, delay: RELAY_RETRY })
+    keepBridgeTicket(connection, websocket, renew)
+    return connection
   }
-  return relayConnection(net, relay.url, relay.bridge)
+  return relayConnection(net, relay.url, relay.bridge, renew)
 }
 
 /**
@@ -99,15 +155,21 @@ const RELAY_RETRY_FIRST_MS = 2_000
 const RELAY_RETRY_MAX_MS = 30_000
 
 /**
- * Asks for the room's relay until it comes: a room's relay is made on the
- * first ask, and a refusal then is a moment, not an answer. A server with no
- * relay at all is the one answer that ends it. Returns the canceller.
+ * Asks for the room's relay until it comes: a refusal is a moment, not an
+ * answer, and a server with no relay at all is the one answer that ends it.
+ * A room nobody publishes in has no relay yet and answers with an empty url:
+ * that answer is handed on too, and asked again until the relay is there.
+ * Returns the canceller.
  */
-export function keepAskingForRelay<T>(ask: () => Promise<T>, got: (relay: T) => void, disabled: string): () => void {
+export function keepAskingForRelay<T extends { url: string }>(ask: () => Promise<T>, got: (relay: T) => void, disabled: string): () => void {
   let cancelled = false
   let timer: ReturnType<typeof setTimeout> | null = null
   const attempt = (wait: number) => {
-    ask().then((relay) => { if (!cancelled) got(relay) }, (error: unknown) => {
+    ask().then((relay) => {
+      if (cancelled) return
+      got(relay)
+      if (!relay.url) timer = setTimeout(() => attempt(Math.min(wait * 2, RELAY_RETRY_MAX_MS)), wait)
+    }, (error: unknown) => {
       if (cancelled || (error instanceof Error && error.message === disabled)) return
       timer = setTimeout(() => attempt(Math.min(wait * 2, RELAY_RETRY_MAX_MS)), wait)
     })

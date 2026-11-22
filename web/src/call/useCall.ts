@@ -92,13 +92,17 @@ export function useCall({ roomId, memberId, capability, send, members, initial, 
   const sendRef = useRef(send)
   sendRef.current = send
 
+  // A room nobody is on the call in has no relay yet: it is asked again the
+  // moment someone switches a microphone or a camera on.
+  const idle = relay !== null && !relay.url
+  const someoneOn = members.some((member) => member.id !== memberId && (member.mic || member.cam))
   useEffect(() => {
     if (!memberId || !capability) return
     return keepAskingForRelay(() => fetchCallRelay(roomId, memberId, capability), setRelay, 'call_disabled')
-  }, [roomId, memberId, capability, relayEpoch])
+  }, [roomId, memberId, capability, relayEpoch, idle && someoneOn])
 
   useEffect(() => {
-    if (!relay) return
+    if (!relay?.url) return
     let disposed = false
     let opened: CallWatchSession | null = null
     void openCallWatch(relay).then((next) => {
@@ -120,11 +124,23 @@ export function useCall({ roomId, memberId, capability, send, members, initial, 
   // a new path.
   const [broadcasting, setBroadcasting] = useState(false)
   useEffect(() => { if (local.mic || local.cam) setBroadcasting(true) }, [local.mic, local.cam])
+  // The token that sends is asked for only by a member going on the call.
+  const [publishRelay, setPublishRelay] = useState<CallRelay | null>(null)
   useEffect(() => {
-    if (!relay || !supported || !broadcasting) return
+    if (!memberId || !capability || !supported || !broadcasting) return
+    const stop = keepAskingForRelay(() => fetchCallRelay(roomId, memberId, capability, true), (next) => {
+      setPublishRelay((current) => (current && current.publishUrl === next.publishUrl && current.path === next.path ? current : next))
+    }, 'call_disabled')
+    return () => {
+      stop()
+      setPublishRelay(null)
+    }
+  }, [roomId, memberId, capability, relayEpoch, supported, broadcasting])
+  useEffect(() => {
+    if (!publishRelay) return
     let disposed = false
     let opened: CallPublisher | null = null
-    void publishCall(relay).then(async (next) => {
+    void publishCall(publishRelay).then(async (next) => {
       if (disposed) { next.close(); return }
       opened = next
       // The room hears about my devices only once the relay has the
@@ -137,7 +153,7 @@ export function useCall({ roomId, memberId, capability, send, members, initial, 
       opened?.close()
       setPublisher(null)
     }
-  }, [relay, supported, broadcasting])
+  }, [publishRelay])
 
   useEffect(() => { publisher?.setMic(local.micTrack ?? undefined) }, [publisher, local.micTrack])
   useEffect(() => { publisher?.setCam(local.camTrack ?? undefined) }, [publisher, local.camTrack])

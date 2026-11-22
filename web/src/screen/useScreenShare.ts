@@ -177,7 +177,7 @@ export function useScreenShare({ roomId, memberId, nickname, capability, isContr
     open: (target) => {
       const current = relayRef.current
       const canvas = canvasesRef.current.get(target)
-      if (!current || !canvas) return null
+      if (!current?.url || !canvas) return null
       return watchScreen(current, screenPath(current.base, target), canvas, mutedRef.current, undefined, volumeRef.current)
         .then((watcher) => {
           const applyAudio = (audio: boolean | undefined) => setRemoteAudio((all) => (all[target] === audio ? all : { ...all, [target]: audio }))
@@ -450,13 +450,16 @@ export function useScreenShare({ roomId, memberId, nickname, capability, isContr
 
   // Everyone needs the relay to watch, and its answer also says whether this
   // member may publish, so it is refetched when the host grants or takes back a stage.
+  // A room nobody shares in has no relay yet: it is asked again the moment a screen goes up.
+  const idle = relay !== null && !relay.url
+  const someoneSharing = screens.some((screen) => screen.memberId !== memberId)
   useEffect(() => {
     if (!memberId || !capability) return
     return keepAskingForRelay(() => fetchScreenRelay(roomId, memberId, capability), (current) => {
       relayRef.current = current
       setRelay(current)
     }, 'screenshare_disabled')
-  }, [roomId, memberId, capability, shareOpen, relayEpoch])
+  }, [roomId, memberId, capability, shareOpen, relayEpoch, idle && someoneSharing])
 
   // A stream granted on the home page is published as soon as the room knows who we are.
   useEffect(() => {
