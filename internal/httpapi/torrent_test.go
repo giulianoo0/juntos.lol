@@ -112,6 +112,17 @@ func TestCleanTrackers(t *testing.T) {
 		"http://[::1]:9999/",
 		"http://[::ffff:10.1.2.3]:80/",
 		"udp://239.1.1.1:9999/announce",
+		"http://redis:6379/",
+		"http://app:8080/api",
+		"http://localhost:6969/announce",
+		"http://127.1:6969/announce",
+		"http://2130706433/announce",
+		"http://0x7f.1/announce",
+		"udp://0177.0.0.1:53/announce",
+		"http://tracker.internal/announce",
+		"http://nas.local/announce",
+		"http://100.64.1.1/announce",
+		"http://u:p@tracker.example/announce",
 	} {
 		_, err := cleanTrackers([]string{bad})
 		require.Error(t, err, bad)
