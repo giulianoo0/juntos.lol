@@ -54,6 +54,8 @@ const (
 	mediaTicketTTL      = 6 * time.Hour
 	mediaTicketsPerHour = 240
 	maxTicketURL        = 2048
+	// maxExtensionBodyBytes fits a ticket's url or a repo, with room to spare.
+	maxExtensionBodyBytes = 4 << 10
 )
 
 // mediaTicket signs one url for an extension's media proxy. The page asks
@@ -66,6 +68,7 @@ func mediaTicket(cfg config.Config, limiter *windowLimiter) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "media_proxy_off"})
 			return
 		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxExtensionBodyBytes)
 		var body struct {
 			Sub string `json:"sub"`
 			URL string `json:"url"`
@@ -199,6 +202,7 @@ func registerExtension(cfg config.Config, access ExtensionAccess) gin.HandlerFun
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "quota_exceeded", "reason": "extension_register_limit"})
 			return
 		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxExtensionBodyBytes)
 		var body struct {
 			Repo string `json:"repo"`
 		}

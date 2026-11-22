@@ -229,6 +229,7 @@ func main() {
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
