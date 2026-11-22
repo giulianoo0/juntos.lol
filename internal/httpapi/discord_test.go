@@ -27,10 +27,13 @@ func TestDiscordRoomsAreRealRooms(t *testing.T) {
 	access, err := store.Access(t.Context(), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, room.JoinPassword, access.Mode)
-	require.True(t, room.VerifyPassword("pipoca", access.PasswordHash))
+	require.True(t, passwordMatches(t, "pipoca", access.PasswordHash))
 	members, err := store.Members(t.Context(), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "Giuli", members[0].Nickname)
+
+	_, err = rooms.CreateRoom(t.Context(), discord.NewRoom{Nickname: "Giuli", Password: "12345"})
+	require.ErrorIs(t, err, discord.ErrPasswordTooShort)
 
 	open, err := rooms.CreateRoom(t.Context(), discord.NewRoom{Nickname: "\x00"})
 	require.NoError(t, err, "a Discord name the site would refuse becomes a random one")

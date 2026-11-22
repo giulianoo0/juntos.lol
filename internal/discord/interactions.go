@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,6 +29,9 @@ type CreatedRoom struct {
 	ID         string
 	OwnerToken string
 }
+
+// ErrPasswordTooShort is a RoomCreator refusing the password the command gave.
+var ErrPasswordTooShort = errors.New("password too short")
 
 // RoomCreator opens a room the same way the site's own form does.
 type RoomCreator interface {
@@ -158,6 +162,10 @@ func (h *Handler) command(w http.ResponseWriter, ctx context.Context, call inter
 		}
 	}
 	created, err := h.Rooms.CreateRoom(ctx, request)
+	if errors.Is(err, ErrPasswordTooShort) {
+		writeJSON(w, ephemeral("A senha precisa ter pelo menos 6 caracteres."))
+		return
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "discord create room failed", "error", err)
 		writeJSON(w, ephemeral("Não deu para criar a sala agora. Tente de novo."))

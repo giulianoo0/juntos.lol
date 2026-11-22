@@ -75,6 +75,60 @@ func TestJoinLimitsGuessing(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, w.Code, "even the right password waits once the budget is spent")
 }
 
+func passwordMatches(t *testing.T, password, encoded string) bool {
+	t.Helper()
+	ok, err := room.VerifyPassword(password, encoded)
+	require.NoError(t, err)
+	return ok
+}
+
+func joinFrom(router http.Handler, ip, password string) int {
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/rooms/r1/join", bytes.NewBufferString(`{"password":"`+password+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = ip + ":5000"
+	router.ServeHTTP(w, req)
+	return w.Code
+}
+
+func TestARoomUnderAttackStillLetsInWhoHasThePassword(t *testing.T) {
+	router, _, _ := newJoinRouter(t, room.JoinPassword, "pipoca")
+	for i := range joinFailuresPerRoom {
+		require.Equal(t, http.StatusUnauthorized, joinFrom(router, fmt.Sprintf("198.51.100.%d", i+1), "milho"))
+	}
+	require.Equal(t, http.StatusOK, joinFrom(router, "203.0.113.7", "pipoca"), "a sala não fecha para quem sabe a senha")
+
+	require.Equal(t, http.StatusUnauthorized, joinFrom(router, "203.0.113.8", "milho"))
+	require.Equal(t, http.StatusUnauthorized, joinFrom(router, "203.0.113.8", "milho"))
+	require.Equal(t, http.StatusTooManyRequests, joinFrom(router, "203.0.113.8", "milho"), "sob ataque, cada endereço tem só duas tentativas")
+}
+
+func TestOneAddressGuessesAcrossRoomsOnlySoMuch(t *testing.T) {
+	limits := newJoinLimits()
+	for i := range joinAttemptsAnyRoom {
+		require.True(t, limits.allow(fmt.Sprintf("room%d", i), "203.0.113.7"))
+	}
+	require.False(t, limits.allow("another", "203.0.113.7"))
+	require.True(t, limits.allow("another", "203.0.113.8"))
+}
+
+func TestANewPasswordHasAtLeastSixCharacters(t *testing.T) {
+	router, _, _ := newJoinRouter(t, room.JoinOpen, "")
+	w := doJSON(router, http.MethodPatch, "/api/rooms/r1/access", `{"memberId":"m1","capability":"secret-capability","joinMode":"password","password":"açaí"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.JSONEq(t, `{"error":"password_too_short"}`, w.Body.String())
+	w = doJSON(router, http.MethodPatch, "/api/rooms/r1/access", `{"memberId":"m1","capability":"secret-capability","joinMode":"password","password":"açaí!!"}`)
+	require.Equal(t, http.StatusOK, w.Code, "conta caracteres, não bytes")
+}
+
+func TestTheHostFlipsTheDoorOnlySoOften(t *testing.T) {
+	router, _, _ := newJoinRouter(t, room.JoinOpen, "")
+	for range accessChangesPerIP {
+		require.Equal(t, http.StatusOK, doJSON(router, http.MethodPatch, "/api/rooms/r1/access", `{"memberId":"m1","capability":"secret-capability","joinMode":"approval"}`).Code)
+	}
+	require.Equal(t, http.StatusTooManyRequests, doJSON(router, http.MethodPatch, "/api/rooms/r1/access", `{"memberId":"m1","capability":"secret-capability","joinMode":"open"}`).Code)
+}
+
 func TestJoinOpenRoomNeedsNoPassword(t *testing.T) {
 	router, _, _ := newJoinRouter(t, room.JoinOpen, "")
 	w := doJSON(router, http.MethodPost, "/api/rooms/r1/join", `{}`)
@@ -114,7 +168,7 @@ func TestAccessIsTheHostsSwitch(t *testing.T) {
 	access, err := store.Access(t.Context(), "r1")
 	require.NoError(t, err)
 	require.Equal(t, room.JoinPassword, access.Mode)
-	require.True(t, room.VerifyPassword("pipoca", access.PasswordHash))
+	require.True(t, passwordMatches(t, "pipoca", access.PasswordHash))
 	require.Equal(t, []string{"r1"}, *notified)
 
 	// Asking for password mode again without one keeps the password already set.
@@ -122,7 +176,7 @@ func TestAccessIsTheHostsSwitch(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	access, err = store.Access(t.Context(), "r1")
 	require.NoError(t, err)
-	require.True(t, room.VerifyPassword("pipoca", access.PasswordHash))
+	require.True(t, passwordMatches(t, "pipoca", access.PasswordHash))
 
 	w = doJSON(router, http.MethodPatch, "/api/rooms/r1/access", `{"memberId":"m1","capability":"secret-capability","joinMode":"approval"}`)
 	require.Equal(t, http.StatusOK, w.Code)
@@ -147,7 +201,7 @@ func TestCreateRoomWithAPassword(t *testing.T) {
 	access, err := store.Access(t.Context(), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, room.JoinPassword, access.Mode)
-	require.True(t, room.VerifyPassword("pipoca", access.PasswordHash))
+	require.True(t, passwordMatches(t, "pipoca", access.PasswordHash))
 
 	w = doJSON(router, http.MethodPost, "/api/rooms", `{"nickname":"giuli","kind":"screen","joinMode":"approval"}`)
 	require.Equal(t, http.StatusCreated, w.Code)

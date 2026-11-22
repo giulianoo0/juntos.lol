@@ -17,7 +17,7 @@ export interface RoomPreview {
 }
 
 /** Why a password did not get a ticket. */
-export type JoinError = 'bad_password' | 'too_many_attempts' | 'room_not_found' | 'failed'
+export type JoinError = 'bad_password' | 'too_many_attempts' | 'room_not_found' | 'busy' | 'failed'
 
 /** What the socket says to someone at the door, and to the host about them. */
 export type DoorEvent =
@@ -54,7 +54,7 @@ export async function requestJoinTicket(roomId: string, password: string): Promi
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: string } | null
-    const known: JoinError[] = ['bad_password', 'too_many_attempts', 'room_not_found']
+    const known: JoinError[] = ['bad_password', 'too_many_attempts', 'room_not_found', 'busy']
     throw new Error(known.find((code) => code === body?.error) ?? 'failed')
   }
   const { ticket } = await response.json() as { ticket: string }
@@ -137,7 +137,10 @@ export async function setRoomAccess(roomId: string, memberId: string, capability
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ memberId, capability, joinMode, ...(password ? { password } : {}) }),
   })
-  if (!response.ok) throw new Error('access change rejected')
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { error?: string } | null
+    throw new Error(body?.error ?? 'access change rejected')
+  }
 }
 
 /**

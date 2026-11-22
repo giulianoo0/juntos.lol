@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/argon2"
@@ -72,51 +73,73 @@ const (
 	argonSaltLen = 16
 )
 
+// ErrPasswordBusy is every hashing slot taken for longer than a request
+// should wait; the caller answers 503 and the person tries again.
+var ErrPasswordBusy = errors.New("password hashing busy")
+
 // HashPassword returns the PHC string for a room password, salt included.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("salt password: %w", err)
 	}
-	key := argonKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	key, err := argonKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	if err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, argonMemory, argonTime, argonThreads,
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
 // VerifyPassword checks a password against a PHC string from HashPassword,
-// using the parameters the string carries.
-func VerifyPassword(password, encoded string) bool {
+// using the parameters the string carries. The error is ErrPasswordBusy
+// alone: a malformed string is just a wrong password.
+func VerifyPassword(password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false
+		return false, nil
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false
+		return false, nil
 	}
 	var memory, passes uint32
 	var threads uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &passes, &threads); err != nil || threads == 0 || passes == 0 || memory > 256*1024 {
-		return false
+		return false, nil
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false
+		return false, nil
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(want) == 0 || len(want) > 64 {
-		return false
+		return false, nil
 	}
-	got := argonKey([]byte(password), salt, passes, memory, threads, uint32(len(want)))
-	return subtle.ConstantTimeCompare(got, want) == 1
+	got, err := argonKey([]byte(password), salt, passes, memory, threads, uint32(len(want)))
+	if err != nil {
+		return false, err
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
-// argonSlots caps how many hashes run at once: each holds argonMemory KiB,
-// and the box has no swap.
-var argonSlots = make(chan struct{}, 3)
+// argonSlots caps how many hashes run at once, in every caller together:
+// each holds argonMemory KiB, and the box has no swap. A hash waits at most
+// argonWait for a slot, so a flood of joins is refused instead of piling up.
+// Variables so tests can shrink them.
+var (
+	argonSlots = make(chan struct{}, 4)
+	argonWait  = 2 * time.Second
+)
 
-func argonKey(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-	argonSlots <- struct{}{}
+func argonKey(password, salt []byte, passes, memory uint32, threads uint8, keyLen uint32) ([]byte, error) {
+	wait := time.NewTimer(argonWait)
+	defer wait.Stop()
+	select {
+	case argonSlots <- struct{}{}:
+	case <-wait.C:
+		return nil, ErrPasswordBusy
+	}
 	defer func() { <-argonSlots }()
-	return argon2.IDKey(password, salt, time, memory, threads, keyLen)
+	return argon2.IDKey(password, salt, passes, memory, threads, keyLen), nil
 }

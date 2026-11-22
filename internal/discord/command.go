@@ -23,7 +23,7 @@ func commands() []any {
 			"description": "Cria uma sala",
 			"options": []any{
 				map[string]any{"type": optionString, "name": "nome", "description": "Nome da sala", "required": false, "max_length": 80},
-				map[string]any{"type": optionString, "name": "senha", "description": "Senha para entrar", "required": false, "max_length": 128},
+				map[string]any{"type": optionString, "name": "senha", "description": "Senha para entrar", "required": false, "min_length": 6, "max_length": 128},
 			},
 		}},
 	}}

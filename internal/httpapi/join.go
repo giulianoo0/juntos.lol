@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/giulianoo0/ss/internal/clientip"
 	"github.com/giulianoo0/ss/internal/config"
 	"github.com/giulianoo0/ss/internal/room"
 )
@@ -22,27 +23,56 @@ type TicketMinter interface {
 
 const (
 	maxJoinBodyBytes = 1 << 10
-	// joinAttemptsPerIP and joinAttemptsPerRoom bound password guessing: one
-	// address gets a handful of tries at one room, and a room gets a few
-	// dozen tries from everyone together, every joinAttemptWindow.
-	joinAttemptsPerIP   = 10
-	joinAttemptsPerRoom = 40
-	joinAttemptWindow   = 10 * time.Minute
-	previewNicknames    = 5
+	// Password guessing is bounded per subscriber, every joinAttemptWindow:
+	// a handful of tries at one room, a few dozen across all rooms. A room
+	// that took joinFailuresPerRoom wrong passwords from everyone together
+	// is under attack from many addresses, and each gets only
+	// joinAttemptsUnderSiege tries there; the room never shuts outright, so
+	// whoever has the password still gets in, and members with a seat take
+	// it back over the socket without coming here.
+	joinAttemptsPerIP      = 10
+	joinAttemptsAnyRoom    = 30
+	joinAttemptsUnderSiege = 2
+	joinFailuresPerRoom    = 40
+	joinAttemptWindow      = 10 * time.Minute
+	previewNicknames       = 5
 )
+
+// joinLimits are the budgets joinRoom spends.
+type joinLimits struct {
+	perRoomIP *windowLimiter
+	perIP     *windowLimiter
+	failures  *windowLimiter
+}
+
+func newJoinLimits() joinLimits {
+	return joinLimits{
+		perRoomIP: newWindowLimiter(joinAttemptsPerIP, joinAttemptWindow),
+		perIP:     newWindowLimiter(joinAttemptsAnyRoom, joinAttemptWindow),
+		failures:  newWindowLimiter(joinFailuresPerRoom, joinAttemptWindow),
+	}
+}
+
+// allow spends one attempt of ip at roomID, or says it has none left.
+func (l joinLimits) allow(roomID, ip string) bool {
+	subscriber := clientip.Subscriber(ip)
+	limit := joinAttemptsPerIP
+	if l.failures.count(roomID) >= joinFailuresPerRoom {
+		limit = joinAttemptsUnderSiege
+	}
+	return l.perRoomIP.allowUpTo(roomID+"|"+subscriber, limit) && l.perIP.allow(subscriber)
+}
 
 // RegisterJoinRoutes mounts the door of a room: what the entry screen may see
 // before joining, trading the password for a ticket, and the host's switch
 // for who gets in.
 func RegisterJoinRoutes(rg *gin.RouterGroup, store *room.Store, cfg config.Config, tickets TicketMinter, authorizer memberAuthorizer, notify func(roomID string)) {
-	perIP := newWindowLimiter(joinAttemptsPerIP, joinAttemptWindow)
-	perRoom := newWindowLimiter(joinAttemptsPerRoom, joinAttemptWindow)
-	rg.POST("/rooms/:id/join", joinRoom(store, tickets, perIP, perRoom, cfg.BehindCloudflare))
+	rg.POST("/rooms/:id/join", joinRoom(store, tickets, newJoinLimits(), cfg.BehindCloudflare))
 	rg.GET("/rooms/:id/preview", previewRoom(store))
-	rg.PATCH("/rooms/:id/access", setRoomAccess(store, authorizer, notify))
+	rg.PATCH("/rooms/:id/access", setRoomAccess(store, authorizer, notify, cfg.BehindCloudflare))
 }
 
-func joinRoom(store *room.Store, tickets TicketMinter, perIP, perRoom *windowLimiter, behindEdge bool) gin.HandlerFunc {
+func joinRoom(store *room.Store, tickets TicketMinter, limits joinLimits, behindEdge bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxJoinBodyBytes)
 		var request struct {
@@ -63,11 +93,17 @@ func joinRoom(store *room.Store, tickets TicketMinter, perIP, perRoom *windowLim
 			return
 		}
 		if access.Mode == room.JoinPassword {
-			if !perIP.allow(roomID+"|"+requestIP(c.Request, behindEdge)) || !perRoom.allow(roomID) {
+			if !limits.allow(roomID, requestIP(c.Request, behindEdge)) {
 				c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_attempts"})
 				return
 			}
-			if !room.VerifyPassword(request.Password, access.PasswordHash) {
+			ok, err := room.VerifyPassword(request.Password, access.PasswordHash)
+			if err != nil {
+				passwordBusy(c)
+				return
+			}
+			if !ok {
+				limits.failures.allow(roomID)
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "bad_password"})
 				return
 			}
@@ -199,6 +235,26 @@ func newWindowLimiter(limit int, window time.Duration) *windowLimiter {
 }
 
 func (l *windowLimiter) allow(key string) bool {
+	return l.allowUpTo(key, l.limit)
+}
+
+// count is how many hits key has in the window, spending none.
+func (l *windowLimiter) count(key string) int {
+	cutoff := time.Now().Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, at := range l.hits[key] {
+		if at.After(cutoff) {
+			n++
+		}
+	}
+	return n
+}
+
+// allowUpTo is allow with a tighter limit for this one call.
+func (l *windowLimiter) allowUpTo(key string, limit int) bool {
+	limit = min(limit, l.limit)
 	now := time.Now()
 	cutoff := now.Add(-l.window)
 	l.mu.Lock()
@@ -217,7 +273,7 @@ func (l *windowLimiter) allow(key string) bool {
 			recent = append(recent, at)
 		}
 	}
-	if len(recent) >= l.limit {
+	if len(recent) >= limit {
 		l.hits[key] = recent
 		return false
 	}

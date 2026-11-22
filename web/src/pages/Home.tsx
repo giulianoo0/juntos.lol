@@ -67,7 +67,10 @@ export function Home({ createRoom }: { createRoom: (input: CreateRoomInput) => P
       const created = await createRoom(input)
       navigate(`/room/${created.roomID}`)
     } catch (error) {
-      setError(t(error instanceof HumanError ? 'human.failed' : 'landing.failed'))
+      const reason = error instanceof Error ? error.message : ''
+      setError(t(error instanceof HumanError ? 'human.failed'
+        : reason === 'password_too_short' ? 'landing.passwordShort'
+          : reason === 'busy' ? 'room.busy' : 'landing.failed'))
       setBusy(false)
     }
   }

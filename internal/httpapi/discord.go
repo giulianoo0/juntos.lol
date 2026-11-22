@@ -128,6 +128,9 @@ func (d discordRooms) CreateRoom(ctx context.Context, request discord.NewRoom) (
 		if len(request.Password) > maxPasswordBytes {
 			return discord.CreatedRoom{}, errors.New("password too long")
 		}
+		if shortPassword(request.Password) {
+			return discord.CreatedRoom{}, discord.ErrPasswordTooShort
+		}
 		hash, err := room.HashPassword(request.Password)
 		if err != nil {
 			return discord.CreatedRoom{}, err
