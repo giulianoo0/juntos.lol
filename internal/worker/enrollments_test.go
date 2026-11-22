@@ -72,3 +72,31 @@ func TestCullForgetsTheEnrollmentOfAGhost(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, key)
 }
+
+func TestEnrollmentTokensAreGoodOnceAndUntilTheyExpire(t *testing.T) {
+	adapters := map[string]func(t *testing.T) Enrollments{
+		"memória":  func(*testing.T) Enrollments { return NewMemoryEnrollments() },
+		"postgres": func(t *testing.T) Enrollments { return NewPGEnrollments(dbtest.New(t)) },
+	}
+	for name, open := range adapters {
+		t.Run(name, func(t *testing.T) {
+			enrollments := open(t)
+			ctx := t.Context()
+			token, hash := NewEnrollmentToken()
+			require.Equal(t, hash, HashEnrollmentToken(token))
+			require.NoError(t, enrollments.AddToken(ctx, hash, time.Now().Add(time.Hour)))
+			ok, err := enrollments.SpendToken(ctx, hash, "w_1")
+			require.NoError(t, err)
+			require.True(t, ok)
+			ok, err = enrollments.SpendToken(ctx, hash, "w_2")
+			require.NoError(t, err)
+			require.False(t, ok, "spent")
+
+			_, stale := NewEnrollmentToken()
+			require.NoError(t, enrollments.AddToken(ctx, stale, time.Now().Add(-time.Second)))
+			ok, err = enrollments.SpendToken(ctx, stale, "w_3")
+			require.NoError(t, err)
+			require.False(t, ok, "expired")
+		})
+	}
+}

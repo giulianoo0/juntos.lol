@@ -33,6 +33,8 @@ COPY internal internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/server ./cmd/server
 # The one-off import of accounts from Redis, run inside this image at deploy.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/migrate-redis ./cmd/migrate-redis
+# One-shot worker enrollment tokens: docker compose exec app /bin/worker-token
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/worker-token ./cmd/worker-token
 
 FROM debian:trixie-slim
 
@@ -45,6 +47,7 @@ RUN apt-get update \
 
 COPY --from=go-build /bin/server /bin/server
 COPY --from=go-build /bin/migrate-redis /bin/migrate-redis
+COPY --from=go-build /bin/worker-token /bin/worker-token
 COPY --from=web-build --chown=app:app /src/web/dist /web
 
 ENV WEB_DIR=/web
