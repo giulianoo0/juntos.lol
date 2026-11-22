@@ -29,31 +29,63 @@ const (
 
 var appChallenge = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
+// Per-IP limits on the app sign-in routes, over appLimitWindow.
+const (
+	appLimitWindow   = 10 * time.Minute
+	appStartsPerIP   = 60
+	appConfirmsPerIP = 30
+	// appPollsPerIP fits a desktop polling every 1.5 s for the whole wait,
+	// a few times over for a shared address.
+	appPollsPerIP = 1200
+)
+
 type appHandoff struct {
 	session   string
 	challenge string
-	expires   time.Time
+	// poll marks a handoff for an app that waits on its challenge; only
+	// those can be taken by challenge, the rest only by their code.
+	poll    bool
+	expires time.Time
 }
 
 type appHandoffs struct {
-	mu    sync.Mutex
-	codes map[string]appHandoff
-	now   func() time.Time
+	mu          sync.Mutex
+	codes       map[string]appHandoff
+	byChallenge map[string]string
+	swept       time.Time
+	now         func() time.Time
 }
 
 func newAppHandoffs() *appHandoffs {
-	return &appHandoffs{codes: map[string]appHandoff{}, now: time.Now}
+	return &appHandoffs{codes: map[string]appHandoff{}, byChallenge: map[string]string{}, now: time.Now}
 }
 
 func (h *appHandoffs) put(code string, handoff appHandoff) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for key, old := range h.codes {
-		if h.now().After(old.expires) {
-			delete(h.codes, key)
+	now := h.now()
+	if now.Sub(h.swept) > appHandoffTTL {
+		for key, old := range h.codes {
+			if now.After(old.expires) {
+				h.dropLocked(key, old)
+			}
 		}
+		h.swept = now
+	}
+	if handoff.poll {
+		if previous, ok := h.byChallenge[handoff.challenge]; ok {
+			h.dropLocked(previous, h.codes[previous])
+		}
+		h.byChallenge[handoff.challenge] = code
 	}
 	h.codes[code] = handoff
+}
+
+func (h *appHandoffs) dropLocked(code string, handoff appHandoff) {
+	delete(h.codes, code)
+	if handoff.poll && h.byChallenge[handoff.challenge] == code {
+		delete(h.byChallenge, handoff.challenge)
+	}
 }
 
 // take spends the code: it answers once, and only before it expires.
@@ -61,36 +93,38 @@ func (h *appHandoffs) take(code string) (appHandoff, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	handoff, ok := h.codes[code]
-	delete(h.codes, code)
-	if !ok || h.now().After(handoff.expires) {
+	if !ok {
+		return appHandoff{}, false
+	}
+	h.dropLocked(code, handoff)
+	if h.now().After(handoff.expires) {
 		return appHandoff{}, false
 	}
 	return handoff, true
 }
 
-// takeChallenge spends the code minted for the challenge, for an app that
-// waits for the browser instead of being handed the code by a link.
+// takeChallenge spends the handoff confirmed for a waiting app's challenge.
+// A handoff minted for a code link is never reachable this way.
 func (h *appHandoffs) takeChallenge(challenge string) (appHandoff, bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	for code, handoff := range h.codes {
-		if subtle.ConstantTimeCompare([]byte(handoff.challenge), []byte(challenge)) != 1 {
-			continue
-		}
-		delete(h.codes, code)
-		if h.now().After(handoff.expires) {
-			return appHandoff{}, false
-		}
-		return handoff, true
+	code, ok := h.byChallenge[challenge]
+	h.mu.Unlock()
+	if !ok {
+		return appHandoff{}, false
 	}
-	return appHandoff{}, false
+	return h.take(code)
 }
 
 // startAppLogin sends the browser through Discord when it has no account yet,
-// then mints the app a session of its own and hands it over by code.
+// then asks it to confirm before any session is minted for the app: a link
+// someone else made would otherwise sign their app in as this account.
 func (a *accountRoutes) startAppLogin(c *gin.Context) {
 	if a.login == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "accounts_disabled"})
+		return
+	}
+	if !a.appStarts.allow(requestIP(c.Request, a.cfg.BehindCloudflare)) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_logins"})
 		return
 	}
 	challenge := c.Query("challenge")
@@ -108,23 +142,27 @@ func (a *accountRoutes) startAppLogin(c *gin.Context) {
 		c.Redirect(http.StatusFound, "/api/auth/discord?next="+url.QueryEscape(back))
 		return
 	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("Content-Security-Policy", "frame-ancestors 'none'")
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	c.Status(http.StatusOK)
+	code := ""
 	if poll {
-		// The desktop app waits for this browser, so the browser must say
-		// yes to the code the app shows: a link sent by someone else would
-		// otherwise sign their app in as this account.
-		c.Header("Cache-Control", "no-store")
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.Status(http.StatusOK)
-		_ = appConfirmPage.Execute(c.Writer, struct {
-			Nickname, Code, Challenge string
-		}{me.Nickname, PairingCode(challenge), challenge})
-		return
+		code = PairingCode(challenge)
 	}
-	a.mintHandoff(c, me.ID, challenge, false)
+	_ = appConfirmPage.Execute(c.Writer, struct {
+		Nickname, Code, Challenge string
+		Poll                      bool
+	}{me.Nickname, code, challenge, poll})
 }
 
 // confirmAppLogin is the yes on the confirmation page.
 func (a *accountRoutes) confirmAppLogin(c *gin.Context) {
+	if !a.appConfirms.allow(requestIP(c.Request, a.cfg.BehindCloudflare)) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_logins"})
+		return
+	}
 	challenge := c.PostForm("challenge")
 	if !appChallenge.MatchString(challenge) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "bad_challenge"})
@@ -134,7 +172,7 @@ func (a *accountRoutes) confirmAppLogin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	a.mintHandoff(c, me.ID, challenge, true)
+	a.mintHandoff(c, me.ID, challenge, c.PostForm("poll") == "1")
 }
 
 // PairingCode is the six letters the app and the browser both show for a
@@ -156,8 +194,8 @@ var appConfirmPage = template.Must(template.New("confirm").Parse(`<!doctype html
 main{display:grid;justify-items:center;gap:22px;text-align:center;padding:24px}h1{margin:0;font-size:22px;font-weight:600}
 .code{font:600 34px/1 ui-monospace,monospace;letter-spacing:.18em;padding:16px 22px;border-radius:16px;background:#232323}
 button{font:inherit;border:0;cursor:pointer;padding:14px 32px;border-radius:999px;background:#ff7640;color:#250f07;font-weight:600}</style>
-</head><body><main><h1>Entrar no app como {{.Nickname}}?</h1><div class="code">{{.Code}}</div>
-<form method="post" action="/api/auth/app/confirm"><input type="hidden" name="challenge" value="{{.Challenge}}"><button type="submit">Entrar</button></form>
+</head><body><main><h1>Entrar no app como {{.Nickname}}?</h1>{{if .Code}}<div class="code">{{.Code}}</div>{{end}}
+<form method="post" action="/api/auth/app/confirm"><input type="hidden" name="challenge" value="{{.Challenge}}">{{if .Poll}}<input type="hidden" name="poll" value="1">{{end}}<button type="submit">Entrar</button></form>
 </main></body></html>`))
 
 func (a *accountRoutes) mintHandoff(c *gin.Context, accountID int64, challenge string, poll bool) {
@@ -174,14 +212,14 @@ func (a *accountRoutes) mintHandoff(c *gin.Context, accountID int64, challenge s
 		return
 	}
 	code := base64.RawURLEncoding.EncodeToString(raw)
-	a.handoffs.put(code, appHandoff{session: session, challenge: challenge, expires: a.handoffs.now().Add(appHandoffTTL)})
+	a.handoffs.put(code, appHandoff{session: session, challenge: challenge, poll: poll, expires: a.handoffs.now().Add(appHandoffTTL)})
 	c.Header("Cache-Control", "no-store")
 	if poll {
 		// The app waits on its own: the code never leaves the server.
 		c.Redirect(http.StatusSeeOther, AppLoginDonePath+"?app=desktop")
 		return
 	}
-	c.Redirect(http.StatusFound, AppLoginDonePath+"?code="+url.QueryEscape(code))
+	c.Redirect(http.StatusSeeOther, AppLoginDonePath+"?code="+url.QueryEscape(code))
 }
 
 var appLoginDonePage = template.Must(template.New("done").Parse(`<!doctype html>
@@ -239,6 +277,10 @@ func (a *accountRoutes) redeemAppLogin(c *gin.Context) {
 // pollAppLogin is the desktop app asking, with its verifier, whether the
 // sign-in it opened in the browser finished; 202 while it has not.
 func (a *accountRoutes) pollAppLogin(c *gin.Context) {
+	if !a.appPolls.allow(requestIP(c.Request, a.cfg.BehindCloudflare)) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_logins"})
+		return
+	}
 	var body struct {
 		Verifier string `json:"verifier"`
 	}

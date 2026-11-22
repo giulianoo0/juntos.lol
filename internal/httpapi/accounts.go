@@ -81,7 +81,10 @@ type accountRoutes struct {
 	// guildChecks is keyed by account.
 	guildChecks *windowLimiter
 	// handoffs carry a sign-in from the browser over to the phone app.
-	handoffs *appHandoffs
+	handoffs    *appHandoffs
+	appStarts   *windowLimiter
+	appConfirms *windowLimiter
+	appPolls    *windowLimiter
 	// social pushes changes to open pages and knows who is online; may be nil.
 	social *Social
 }
@@ -101,6 +104,9 @@ func RegisterAccountRoutes(rg *gin.RouterGroup, cfg config.Config, accounts *acc
 
 		guildChecks: newWindowLimiter(guildChecksPerHour, time.Hour),
 		handoffs:    newAppHandoffs(),
+		appStarts:   newWindowLimiter(appStartsPerIP, appLimitWindow),
+		appConfirms: newWindowLimiter(appConfirmsPerIP, appLimitWindow),
+		appPolls:    newWindowLimiter(appPollsPerIP, appLimitWindow),
 	}
 	if cfg.DiscordBotToken != "" && cfg.PublicOrigin != "" {
 		routes.bot = &discord.API{Base: cfg.DiscordAPIBase, BotToken: cfg.DiscordBotToken, Client: &http.Client{Timeout: 10 * time.Second}}

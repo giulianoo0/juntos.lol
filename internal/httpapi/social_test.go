@@ -215,10 +215,11 @@ func TestDesktopLoginWaitsForTheBrowserToSayYesToTheSameCode(t *testing.T) {
 	page := rig.do(http.MethodGet, "/api/auth/app?poll=1&challenge="+challenge, "", session)
 	require.Equal(t, http.StatusOK, page.Code)
 	require.Contains(t, page.Body.String(), PairingCode(challenge))
+	require.Contains(t, page.Body.String(), `name="poll" value="1"`)
 	require.Equal(t, http.StatusAccepted, poll(), "abrir o link sozinho não entra")
 
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/app/confirm", strings.NewReader(url.Values{"challenge": {challenge}}.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/app/confirm", strings.NewReader(url.Values{"challenge": {challenge}, "poll": {"1"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(session)
 	rig.router.ServeHTTP(w, req)
