@@ -7,7 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	gosync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,41 +428,79 @@ func TestStoreClientSubtitlesRejectsBadASS(t *testing.T) {
 func TestStoreSubtitleFont(t *testing.T) {
 	cfg := testCfg(t)
 	store := newTestStore(t)
-	now := time.Now()
-	require.NoError(t, store.Create(t.Context(), &room.Room{
-		ID: "rf", FileName: "movie.mkv", Status: "uploading", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-	}))
+	addUploadingRoom(t, store, "r1")
+	require.NoError(t, store.ReserveUpload(t.Context(), "r1", "client:c", time.Now()))
+	require.NoError(t, store.SetSourceHolder(t.Context(), "r1", "m-source", "upload"))
 	e := gin.New()
 	RegisterSubtitlesRoute(e.Group("/api"), store, cfg, testMemberAuthorizer{allowed: true}, nil, nil)
 
-	post := func(name, payload string) *httptest.ResponseRecorder {
+	post := func(name, payload string, headers map[string]string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/api/rooms/rf/subtitles/fonts?name="+name, strings.NewReader(payload))
+		req := httptest.NewRequest(http.MethodPost, "/api/rooms/r1/subtitles/fonts?name="+name, strings.NewReader(payload))
 		req.Header.Set("Content-Type", "application/octet-stream")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
 		e.ServeHTTP(w, req)
 		return w
 	}
+	asProducer := map[string]string{fontClaimHeader: "client:c"}
 
-	w := post("OpenSans.ttf", "fontbytes")
+	require.Equal(t, http.StatusForbidden, post("OpenSans.ttf", "fontbytes", nil).Code, "sem prova não sobe")
+	require.Equal(t, http.StatusForbidden, post("OpenSans.ttf", "fontbytes", map[string]string{fontClaimHeader: "client:outro"}).Code)
+	require.Equal(t, http.StatusForbidden, post("OpenSans.ttf", "fontbytes",
+		map[string]string{fontMemberHeader: "m-convidado", fontCapabilityHeader: "secret-capability"}).Code)
+
+	w := post("OpenSans.ttf", "fontbytes", asProducer)
 	require.Equal(t, http.StatusOK, w.Code)
 
-	got, err := store.Get(t.Context(), "rf")
+	got, err := store.Get(t.Context(), "r1")
 	require.NoError(t, err)
 	require.Len(t, got.SubtitleFonts, 1)
 	require.Equal(t, "OpenSans.ttf", got.SubtitleFonts[0].Name)
 	require.True(t, strings.HasPrefix(got.SubtitleFonts[0].File, "fonts/f_"))
-	data, err := os.ReadFile(filepath.Join(cfg.DataDir, "rooms", "rf", "subs", got.SubtitleFonts[0].File))
+	data, err := os.ReadFile(filepath.Join(cfg.DataDir, "rooms", "r1", "subs", got.SubtitleFonts[0].File))
 	require.NoError(t, err)
 	require.Equal(t, "fontbytes", string(data))
 
-	w = post("OpenSans.ttf", "fontbytes")
+	w = post("OpenSans.ttf", "fontbytes", map[string]string{fontMemberHeader: "m-source", fontCapabilityHeader: "secret-capability"})
 	require.Equal(t, http.StatusOK, w.Code)
-	got, err = store.Get(t.Context(), "rf")
+	got, err = store.Get(t.Context(), "r1")
 	require.NoError(t, err)
 	require.Len(t, got.SubtitleFonts, 1)
 
-	w = post("evil.exe", "MZ")
+	w = post("evil.exe", "MZ", asProducer)
 	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestSubtitleFontLimitHoldsUnderConcurrentUploads(t *testing.T) {
+	store := newTestStore(t)
+	addUploadingRoom(t, store, "r1")
+	require.NoError(t, store.ReserveUpload(t.Context(), "r1", "client:c", time.Now()))
+	cfg := testCfg(t)
+	e := gin.New()
+	RegisterSubtitlesRoute(e.Group("/api"), store, cfg, nil, nil, nil)
+
+	var accepted atomic.Int32
+	var wg gosync.WaitGroup
+	for i := range maxSubtitleFonts + 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/rooms/r1/subtitles/fonts?name=f.ttf", strings.NewReader("fonte-"+strconv.Itoa(i)))
+			req.Header.Set(fontClaimHeader, "client:c")
+			e.ServeHTTP(w, req)
+			if w.Code == http.StatusOK {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.LessOrEqual(t, int(accepted.Load()), maxSubtitleFonts)
+	files, err := os.ReadDir(filepath.Join(cfg.DataDir, "rooms", "r1", "subs", "fonts"))
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(files), maxSubtitleFonts, "nada além do limite chega ao disco")
 }
 
 func TestStoreFleetSubtitlesNeedsTheProducerClaim(t *testing.T) {

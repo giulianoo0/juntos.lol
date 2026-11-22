@@ -314,13 +314,11 @@ impl Extractor {
             }
             let bytes = tokio::fs::read(entry.path()).await?;
             let url = format!("{}/api/rooms/{}/subtitles/fonts", self.api_base, self.room_id);
-            let response = self
+            let request = self
                 .client
                 .post(&url)
-                .query(&[("name", name.as_str()), ("mediaGeneration", &self.media_generation.to_string())])
-                .body(bytes)
-                .send()
-                .await?;
+                .query(&[("name", name.as_str()), ("mediaGeneration", &self.media_generation.to_string())]);
+            let response = font_auth(request, &self.auth).body(bytes).send().await?;
             if response.status().is_success() {
                 posted += 1;
             } else {
@@ -338,6 +336,16 @@ impl Extractor {
 pub enum PublishAuth {
     Claim(String),
     Producer { member_id: String, capability: String },
+}
+
+/// A font goes up as raw bytes, so its proof rides in headers.
+pub fn font_auth(request: reqwest::RequestBuilder, auth: &PublishAuth) -> reqwest::RequestBuilder {
+    match auth {
+        PublishAuth::Claim(claim) => request.header("X-Media-Claim", claim),
+        PublishAuth::Producer { member_id, capability } => request
+            .header("X-Member-Id", member_id)
+            .header("X-Member-Capability", capability),
+    }
 }
 
 /// Where a publish of tracks goes, by who sends it.
@@ -481,6 +489,17 @@ mod tests {
         assert!(body.get("claim").is_none());
         assert_eq!((body["memberId"].as_str(), body["capability"].as_str()), (Some("m1"), Some("cap")));
         assert_eq!(body["tracks"][0]["title"], "Português – Brasil");
+    }
+
+    #[test]
+    fn fonts_carry_the_same_proof_in_headers() {
+        let client = reqwest::Client::new();
+        let headers = |auth: &PublishAuth| font_auth(client.post("http://x/f"), auth).build().unwrap().headers().clone();
+        let fleet = headers(&PublishAuth::Claim("client:abc".into()));
+        assert_eq!(fleet["x-media-claim"], "client:abc");
+        let app = headers(&PublishAuth::Producer { member_id: "m1".into(), capability: "cap".into() });
+        assert_eq!((app["x-member-id"].to_str().unwrap(), app["x-member-capability"].to_str().unwrap()), ("m1", "cap"));
+        assert!(app.get("x-media-claim").is_none());
     }
 
     fn plan() -> SourcePlan {
