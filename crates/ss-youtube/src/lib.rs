@@ -588,6 +588,19 @@ fn stale_extractor(stderr: &str) -> bool {
         || lower.contains("please report this issue")
 }
 
+const CACHE_MAX: usize = 256;
+
+/// Stores a resolution, dropping the expired ones and, past the cap, the
+/// oldest: every distinct video otherwise stays in memory for good.
+fn remember<T>(cache: &mut HashMap<String, (Instant, T)>, url: &str, value: T, now: Instant) {
+    cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
+    while cache.len() >= CACHE_MAX {
+        let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else { break };
+        cache.remove(&oldest);
+    }
+    cache.insert(url.to_string(), (now, value));
+}
+
 /// Runs yt-dlp, caches resolutions, and hands streams fresh URLs when the
 /// old ones expire.
 pub struct Resolver {
@@ -699,7 +712,7 @@ impl Resolver {
         let live = info.is_live == Some(true) || matches!(info.live_status.as_deref(), Some("is_live") | Some("is_upcoming"));
         let picked = if live { Picked::Live(crate::live::select(&info)?) } else { Picked::Vod(select(&info)?) };
         let resolved = Arc::new(Resolved { info, picked });
-        self.cache.lock().insert(url.to_string(), (Instant::now(), resolved.clone()));
+        remember(&mut self.cache.lock(), url, resolved.clone(), Instant::now());
         Ok(resolved)
     }
 
@@ -914,5 +927,20 @@ mod failure_tests {
     fn a_quoted_segment_url_is_stripped_too() {
         let stderr = "[in#0] Error when loading first segment 'https://rr5.googlevideo.com/videoplayback/playlist_type/DVR/sq/1'\nError opening input: Input/output error\n";
         assert_eq!(classify_failure(stderr).code(), "youtube_tool");
+    }
+
+    #[test]
+    fn the_cache_forgets_expired_and_caps_the_rest() {
+        let start = Instant::now();
+        let mut cache = HashMap::new();
+        remember(&mut cache, "old", 0, start);
+        remember(&mut cache, "new", 1, start + CACHE_TTL);
+        assert!(!cache.contains_key("old"));
+        for i in 0..CACHE_MAX + 10 {
+            remember(&mut cache, &format!("v{i}"), i, start + CACHE_TTL + Duration::from_millis(i as u64));
+        }
+        assert_eq!(cache.len(), CACHE_MAX);
+        assert!(cache.contains_key(&format!("v{}", CACHE_MAX + 9)));
+        assert!(!cache.contains_key("v0"));
     }
 }
