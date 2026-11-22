@@ -33,7 +33,37 @@ const (
 	budgetSlackDenominator  = 4
 	maxClientAudioTracks    = 32
 	maxClientChapters       = 512
+	maxClientRunBodyBytes   = 4 << 10
+	// A room keeps its byte budget across swaps: room for the largest film
+	// and as much again of whatever follows it.
+	roomBudgetGenerations = 2
+	// Three hours at four-second segments, over video, its 480p variant and
+	// 32 audio tracks, is ~92k objects; seeks overlap regions, so a room may
+	// sign about three times that over its life.
+	defaultClientMaxObjects = 300_000
+	// A region's tail segment is the one legitimately under
+	// SmallClientSegmentBytes, once per stream: 64 regions of 34 streams.
+	maxSmallClientSegments = 4096
 )
+
+// Signing is cheap and every signed object is a paid write, so the presign is
+// held to a pace well above any producer's (a browser signs as each of its
+// eight PUTs frees, the remux worker 16 at a time every 100 ms) and the
+// publish to one well above its two-second round plus the drain's half-second.
+var (
+	presignObjectsPerClaim  = rateSpec{rate: 400, burst: 4000}
+	presignRequestsPerIP    = rateSpec{rate: 200, burst: 1000}
+	publishRequestsPerClaim = rateSpec{rate: 10, burst: 40}
+)
+
+type rateSpec struct{ rate, burst float64 }
+
+func (r rateSpec) limiter() *tokenLimiter { return newTokenLimiter(r.rate, r.burst) }
+
+func tooFast(c *gin.Context) {
+	c.Header("Retry-After", "1")
+	c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate_limited"})
+}
 
 // ClientMediaBucket is the part of the bucket this path needs: signing writes it
 // will never relay, and confirming they landed without reading the bytes back.
@@ -59,7 +89,7 @@ func RegisterClientMediaRoutes(rg *gin.RouterGroup, store *room.Store, cfg confi
 	}
 	rg.POST("/rooms/:id/client-media/claim", claimClientMedia(store, cfg))
 	rg.POST("/rooms/:id/client-media/presign", presignClientMedia(store, cfg, bucket))
-	rg.POST("/rooms/:id/client-media/publish", publishClientMedia(store, cfg, bucket, hooks))
+	rg.POST("/rooms/:id/client-media/publish", publishClientMedia(store, cfg, bucket, hooks, publishRequestsPerClaim.limiter()))
 	rg.POST("/rooms/:id/client-media/metadata", metadataClientMedia(store, hooks))
 	rg.DELETE("/rooms/:id/client-media", releaseClientMedia(store))
 	rg.POST("/rooms/:id/client-media/run", setClientMediaRun(store))
@@ -82,6 +112,10 @@ func setClientMediaRun(store *room.Store) gin.HandlerFunc {
 			c.Status(http.StatusNotFound)
 			return
 		}
+		if _, ok := loadLiveRoom(c, store, roomID); !ok {
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxClientRunBodyBytes)
 		var req clientRunRequest
 		if err := c.ShouldBindJSON(&req); err != nil || len(req.RunID) > 64 || !validRunID(req.RunID) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -199,10 +233,24 @@ type presignedObject struct {
 }
 
 func presignClientMedia(store *room.Store, cfg config.Config, bucket ClientMediaBucket) gin.HandlerFunc {
+	perClaim, perIP := presignObjectsPerClaim.limiter(), presignRequestsPerIP.limiter()
+	limits := room.PresignLimits{
+		MaxBytes:   maxClientBytes(cfg) * roomBudgetGenerations,
+		MaxObjects: cfg.ClientMediaMaxObjects,
+		MaxSmall:   maxSmallClientSegments,
+	}
+	if limits.MaxObjects <= 0 {
+		limits.MaxObjects = defaultClientMaxObjects
+	}
+	cacheControl := media.ClientObjectCacheControl(time.Duration(max(cfg.RoomTTLHours, 1)) * time.Hour)
 	return func(c *gin.Context) {
 		roomID := c.Param("id")
 		if !validMediaRoomID(roomID) {
 			c.Status(http.StatusNotFound)
+			return
+		}
+		if !perIP.allow(requestIP(c.Request, cfg.BehindCloudflare), 1) {
+			tooFast(c)
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxClientMediaBodyBytes)
@@ -215,9 +263,13 @@ func presignClientMedia(store *room.Store, cfg config.Config, bucket ClientMedia
 		if !ok {
 			return
 		}
+		if !perClaim.allow(req.Claim, float64(len(req.Objects))) {
+			tooFast(c)
+			return
+		}
 
-		var declared int64
 		types := make([]string, len(req.Objects))
+		charged := make([]room.PresignObject, len(req.Objects))
 		for i, object := range req.Objects {
 			contentType, valid := media.ClientObjectContentType(object.Name)
 			if !valid || object.Size <= 0 || object.Size > media.MaxClientObjectBytes {
@@ -225,15 +277,26 @@ func presignClientMedia(store *room.Store, cfg config.Config, bucket ClientMedia
 				return
 			}
 			types[i] = contentType
-			declared += object.Size
+			charged[i] = room.PresignObject{Name: object.Name, Size: object.Size,
+				Small: media.IsClientSegment(object.Name) && object.Size < media.SmallClientSegmentBytes}
 		}
-		total, err := store.AddClientMediaBytes(c.Request.Context(), roomID, declared)
-		if err != nil {
-			c.Status(http.StatusInternalServerError)
-			return
-		}
-		if total > maxClientBytes(cfg) {
+		err := store.ChargePresign(c.Request.Context(), roomID, storedRoom.MediaGeneration, charged, limits)
+		switch {
+		case errors.Is(err, room.ErrPresignBytes):
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "upload_budget_exceeded"})
+			return
+		case errors.Is(err, room.ErrPresignObjects), errors.Is(err, room.ErrPresignSmall):
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "upload_objects_exceeded"})
+			return
+		case errors.Is(err, room.ErrPresignGeneration):
+			c.JSON(http.StatusConflict, gin.H{"error": "stale_generation"})
+			return
+		case errors.Is(err, room.ErrNotFound):
+			c.JSON(http.StatusForbidden, gin.H{"error": "claim_mismatch"})
+			return
+		case err != nil:
+			slog.ErrorContext(c.Request.Context(), "charge client presign", "room_id", roomID, "error", err)
+			c.Status(http.StatusInternalServerError)
 			return
 		}
 
@@ -241,7 +304,7 @@ func presignClientMedia(store *room.Store, cfg config.Config, bucket ClientMedia
 		for i, object := range req.Objects {
 			key := media.HLSObjectKey(roomID, storedRoom.MediaGeneration, object.Name)
 			url, headers, err := bucket.PresignPut(c.Request.Context(), key, types[i],
-				media.ClientObjectCacheControl, object.Size, presignExpiry)
+				cacheControl, object.Size, presignExpiry)
 			if err != nil {
 				slog.ErrorContext(c.Request.Context(), "presign client media failed",
 					"room_id", roomID, "name", object.Name, "error", err)
@@ -295,7 +358,7 @@ type publishRequest struct {
 const maxClientRegions = 64
 
 func publishClientMedia(store *room.Store, cfg config.Config, bucket ClientMediaBucket,
-	hooks ClientMediaHooks) gin.HandlerFunc {
+	hooks ClientMediaHooks, perClaim *tokenLimiter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roomID := c.Param("id")
 		if !validMediaRoomID(roomID) {
@@ -319,6 +382,10 @@ func publishClientMedia(store *room.Store, cfg config.Config, bucket ClientMedia
 		if !ok {
 			return
 		}
+		if !perClaim.allow(req.Claim, 1) {
+			tooFast(c)
+			return
+		}
 		if req.MediaGeneration != nil && *req.MediaGeneration != storedRoom.MediaGeneration {
 			c.JSON(http.StatusConflict, gin.H{"error": "stale_generation"})
 			return
@@ -328,14 +395,27 @@ func publishClientMedia(store *room.Store, cfg config.Config, bucket ClientMedia
 			c.JSON(http.StatusBadRequest, gin.H{"error": "too many confirmations"})
 			return
 		}
+		for _, name := range req.Confirm {
+			if _, valid := media.ClientObjectContentType(name); !valid {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid object", "name": name})
+				return
+			}
+		}
+		// Only a name this generation signed is worth a HEAD: any other is
+		// left unconfirmed, as an object not there yet would be.
+		signed, err := store.Presigned(ctx, roomID, storedRoom.MediaGeneration, req.Confirm)
+		if err != nil {
+			slog.ErrorContext(ctx, "read presigned names", "room_id", roomID, "error", err)
+			c.Status(http.StatusInternalServerError)
+			return
+		}
 		confirmed := make([]string, 0, len(req.Confirm))
 		var group errgroup.Group
 		group.SetLimit(confirmConcurrency)
 		results := make([]bool, len(req.Confirm))
 		for i, name := range req.Confirm {
-			if _, valid := media.ClientObjectContentType(name); !valid {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid object", "name": name})
-				return
+			if !signed[i] {
+				continue
 			}
 			group.Go(func() error {
 				size, err := bucket.Stat(ctx, media.HLSObjectKey(roomID, storedRoom.MediaGeneration, name))

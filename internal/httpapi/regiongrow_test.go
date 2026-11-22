@@ -18,6 +18,7 @@ func TestRegionProducedMsKeepsGrowing(t *testing.T) {
 	e := clientMediaEngine(t, store, bucket, ClientMediaHooks{})
 	claim := claimRoom(t, e, "r1")
 
+	presignNames(t, e, claim, "r1", "r2_cinit_1.mp4", "r2_cs_1_1.m4s", "r2_cs_1_2.m4s")
 	require.NoError(t, bucket.Put(t.Context(), media.HLSObjectKey("r1", 0, "r2_cinit_1.mp4"), strings.NewReader("x"), 1, "video/mp4", ""))
 	require.NoError(t, bucket.Put(t.Context(), media.HLSObjectKey("r1", 0, "r2_cs_1_1.m4s"), strings.NewReader("x"), 1, "video/iso.segment", ""))
 	require.NoError(t, bucket.Put(t.Context(), media.HLSObjectKey("r1", 0, "r2_cs_1_2.m4s"), strings.NewReader("x"), 1, "video/iso.segment", ""))

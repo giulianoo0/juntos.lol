@@ -164,6 +164,15 @@ func main() {
 			swarms.forget(roomID)
 		},
 		CancelLive: torrents.CancelRoomLive,
+		RemoveMedia: func(roomID string, generation int) {
+			go func() {
+				removeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+				defer cancel()
+				if err := bucket.RemovePrefix(removeCtx, media.MediaPrefix(roomID, generation)); err != nil {
+					slog.Warn("remove replaced media", "room_id", roomID, "generation", generation, "error", err)
+				}
+			}()
+		},
 	}
 	hub.OnStageClose(func(roomID, kind string) {
 		closeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

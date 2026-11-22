@@ -28,14 +28,24 @@ const maxSourceBodyBytes = 16 << 10
 // producer and nothing else. ResetPlayback runs once the room points at the
 // new source, before its status is announced, so members drop the old clock
 // before they look for new media. NotifyRoomUpdated tells members to refetch
-// the room, for changes that are not the media's status.
+// the room, for changes that are not the media's status. RemoveMedia deletes
+// a generation the room has moved past from the bucket, so a swap does not
+// leave it there until the lifecycle comes for it.
 type SourceHooks struct {
 	CancelMedia       func(roomID string)
 	CancelLive        func(roomID string)
 	NotifyStatus      func(roomID, status string)
 	NotifyRoomUpdated func(roomID string)
 	ResetPlayback     func(roomID string)
+	RemoveMedia       func(roomID string, generation int)
 }
+
+// A swap empties the bucket of the previous media and starts a new upload
+// budget's worth of work; a room gets a handful in a short while, not a loop.
+const (
+	maxSwapsPerWindow = 10
+	swapWindow        = 10 * time.Minute
+)
 
 // changeSourceRequest is a member's seat, or the creator's ownerToken while
 // the room has not seated them yet. Kind is upload, youtube or local: a
@@ -59,12 +69,12 @@ type changeSourceRequest struct {
 // holding it; members, chat, controller, screens and live all survive.
 func RegisterSourceRoute(rg *gin.RouterGroup, store *room.Store, cfg config.Config,
 	authorizer stageAuthorizer, hooks SourceHooks) {
-	rg.POST("/rooms/:id/source", changeSource(store, cfg, authorizer, hooks))
+	rg.POST("/rooms/:id/source", changeSource(store, cfg, authorizer, hooks, newWindowLimiter(maxSwapsPerWindow, swapWindow)))
 	rg.POST("/rooms/:id/local/promote", promoteLocal(store, cfg, authorizer, hooks))
 }
 
 func changeSource(store *room.Store, cfg config.Config, authorizer stageAuthorizer,
-	hooks SourceHooks) gin.HandlerFunc {
+	hooks SourceHooks, swaps *windowLimiter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roomID := c.Param("id")
 		if !validMediaRoomID(roomID) {
@@ -107,6 +117,11 @@ func changeSource(store *room.Store, cfg config.Config, authorizer stageAuthoriz
 		} else if !authorizeStage(c, authorizer, storedRoom, req.MemberID, req.Capability, room.StageMedia, true) {
 			return
 		}
+		if !swaps.allow(roomID) {
+			c.Header("Retry-After", "60")
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_swaps"})
+			return
+		}
 
 		generation, err := swapMedia(c.Request.Context(), store, cfg, hooks, roomID, holder, fileName, status, localDuration(status, req), req.LocalCopy)
 		if errors.Is(err, room.ErrNotFound) {
@@ -140,6 +155,14 @@ func swapMedia(ctx context.Context, store *room.Store, cfg config.Config, hooks 
 	_, generation, err := store.SwapSource(ctx, roomID, holder, fileName, status, time.Now())
 	if err != nil {
 		return 0, err
+	}
+	if previous := generation - 1; previous >= 0 {
+		if err := store.ForgetPresigned(ctx, roomID, previous); err != nil {
+			slog.WarnContext(ctx, "forget presigned names", "room_id", roomID, "error", err)
+		}
+		if hooks.RemoveMedia != nil {
+			hooks.RemoveMedia(roomID, previous)
+		}
 	}
 	if durationMs > 0 {
 		if err := store.SetMediaDuration(ctx, roomID, durationMs); err != nil {

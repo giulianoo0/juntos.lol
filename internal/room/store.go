@@ -78,6 +78,7 @@ func (s *Store) Create(ctx context.Context, r *Room) error {
 			"audio_tracks", audio,
 			"subtitle_tracks", subs,
 			"bitmap_subs_skipped", r.BitmapSubsSkipped,
+			"client_media_objects", 0,
 			"created_at", r.CreatedAt.Format(time.RFC3339Nano),
 			"expires_at", r.ExpiresAt.Format(time.RFC3339Nano),
 			"expires_at_unix_ms", r.ExpiresAt.UnixMilli(),
@@ -119,6 +120,7 @@ func (s *Store) CreateWithMember(ctx context.Context, r *Room, m Member) error {
 			"audio_tracks", audio,
 			"subtitle_tracks", subs,
 			"bitmap_subs_skipped", r.BitmapSubsSkipped,
+			"client_media_objects", 0,
 			"created_at", r.CreatedAt.Format(time.RFC3339Nano),
 			"expires_at", r.ExpiresAt.Format(time.RFC3339Nano),
 			"expires_at_unix_ms", r.ExpiresAt.UnixMilli(),
@@ -639,29 +641,6 @@ func (s *Store) SetTracks(ctx context.Context, id string, audio, subs []TrackInf
 	)
 }
 
-// AddClientMediaBytes charges delta bytes against the room's client-upload
-// budget and returns the new total. It only lands on a room that still holds
-// a client claim and has not expired, so a sweep cannot be raced into
-// recreating a TTL-less hash.
-func (s *Store) AddClientMediaBytes(ctx context.Context, id string, delta int64) (int64, error) {
-	result, err := s.rdb.Eval(ctx, `
-if not redis.call('EXISTS', KEYS[1]) or not redis.call('HGET', KEYS[1], 'upload_id') then return false end
-redis.call('HSET', KEYS[1], 'client_media_touched', ARGV[2])
-return redis.call('HINCRBY', KEYS[1], 'client_media_bytes', ARGV[1])
-`, []string{roomKey(id)}, delta, strconv.FormatInt(time.Now().UnixMilli(), 10)).Result()
-	if errors.Is(err, redis.Nil) {
-		return 0, ErrNotFound
-	}
-	if err != nil {
-		return 0, fmt.Errorf("charge client media bytes: %w", err)
-	}
-	total, ok := result.(int64)
-	if !ok {
-		return 0, ErrNotFound
-	}
-	return total, nil
-}
-
 // TouchClientClaim refreshes the heartbeat on a room's client claim, so the
 // sweeper can tell a live remux from a tab that died holding the room.
 func (s *Store) TouchClientClaim(ctx context.Context, id string) error {
@@ -908,10 +887,11 @@ else
   redis.call('HDEL', KEYS[1], 'local_source')
 end
 redis.call('HDEL', KEYS[1], 'upload_id', 'error_message', 'client_subs', 'chapters', 'subtitle_fonts', 'imported_subtitle_tracks',
-  'client_media_bytes', 'client_media_touched', 'source_bytes', 'received_bytes', 'preview_phase', 'preview_target_bytes',
+  'client_media_small', 'client_media_touched', 'source_bytes', 'received_bytes', 'preview_phase', 'preview_target_bytes',
 		'swarm_peers', 'swarm_down_speed', 'swarm_have_bytes', 'swarm_selected_bytes', 'swarm_disk_bytes', 'media_regions',
   'duration_ms', 'media_offset_ms', 'producer_run', 'producer_seq', 'producer_digest', 'metadata_token',
   'source_origin', 'source_kind', 'renditions', 'local_copy', 'source_yielded')
+redis.call('HSETNX', KEYS[1], 'client_media_objects', 0)
 redis.call('DEL', KEYS[2])
 redis.call('DEL', KEYS[3])
 redis.call('DEL', KEYS[4])

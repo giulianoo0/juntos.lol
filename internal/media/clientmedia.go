@@ -2,7 +2,9 @@ package media
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // The server's half of the client media pipeline: the object names it will
@@ -12,10 +14,25 @@ import (
 const (
 	ClientSegmentContentType = "video/iso.segment"
 	ClientInitContentType    = "video/mp4"
-	ClientObjectCacheControl = "public, max-age=31536000, immutable"
 	MaxClientPlaylistBytes   = 512 << 10
 	MaxClientObjectBytes     = 256 << 20
+	// SmallClientSegmentBytes is less than any whole segment of any stream:
+	// four seconds of the quietest audio still carry more. Only a region's
+	// tail comes in under it.
+	SmallClientSegmentBytes = 1 << 10
 )
+
+// ClientObjectCacheControl lets the edge keep an object only as long as the
+// room may live: the bucket's lifecycle deletes the object, never the edge's
+// copy, so a year-long max-age kept serving media after its room was gone.
+func ClientObjectCacheControl(roomTTL time.Duration) string {
+	return "public, max-age=" + strconv.FormatInt(int64(roomTTL/time.Second), 10) + ", immutable"
+}
+
+// IsClientSegment tells a segment from an init in a valid object name.
+func IsClientSegment(name string) bool {
+	return strings.HasSuffix(name, ".m4s")
+}
 
 var (
 	clientObjectName   = regexp.MustCompile(`^(r\d{1,6}_)?(cinit_\d{1,4}\.mp4|cs_\d{1,4}_\d{1,7}\.m4s)$`)
