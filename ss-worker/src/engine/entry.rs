@@ -35,7 +35,8 @@ pub struct Entry {
     pub selected_file: Option<usize>,
     pub selected_bytes: u64,
     pub ever_selected: HashSet<usize>,
-    pub slots: HashMap<(usize, Prio), Arc<StreamSlot>>,
+    /// Keyed by the reading room too: one room's hints never move another's window.
+    pub slots: HashMap<(String, usize, Prio), Arc<StreamSlot>>,
     pub floors: Floors,
     pub retried: bool,
     pub fill: Fill,

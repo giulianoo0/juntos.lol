@@ -641,7 +641,7 @@ impl Engine {
             .map(|e| e.floors.of(reader))
             .context("unknown torrent")?;
         if prio != Prio::Head && size >= slots::MIN_POOLED_FILE {
-            let slot = self.slot(infohash, &handle, index, prio, start).await?;
+            let slot = self.slot(infohash, reader, &handle, index, prio, start).await?;
             if let Ok(mut stream) = slot.stream.clone().try_lock_owned() {
                 stream.seek(SeekFrom::Start(start)).await?;
                 slot.touch(start);
@@ -669,7 +669,7 @@ impl Engine {
             }
         }
         if prio == Prio::Playhead && size >= slots::MIN_POOLED_FILE {
-            if let Some(slot) = self.existing_slot(infohash, index, prio) {
+            if let Some(slot) = self.existing_slot(infohash, reader, index, prio) {
                 if slot.cursor().abs_diff(start) > window::BEHIND {
                     slot.set_wanted(start);
                     slot.keep_alive();
@@ -703,20 +703,21 @@ impl Engine {
         })
     }
 
-    fn existing_slot(&self, infohash: &str, index: usize, prio: Prio) -> Option<Arc<slots::StreamSlot>> {
+    fn existing_slot(&self, infohash: &str, reader: &str, index: usize, prio: Prio) -> Option<Arc<slots::StreamSlot>> {
         let map = self.torrents.lock();
-        map.get(infohash).and_then(|e| e.slots.get(&(index, prio)).cloned())
+        map.get(infohash).and_then(|e| e.slots.get(&(reader.to_owned(), index, prio)).cloned())
     }
 
     async fn slot(
         &self,
         infohash: &str,
+        reader: &str,
         handle: &Handle,
         index: usize,
         prio: Prio,
         start: u64,
     ) -> anyhow::Result<Arc<slots::StreamSlot>> {
-        let key = (index, prio);
+        let key = (reader.to_owned(), index, prio);
         {
             let map = self.torrents.lock();
             let entry = map.get(infohash).context("unknown torrent")?;
@@ -749,7 +750,7 @@ impl Engine {
         let size = self.file_size(infohash, index)?;
         let offset = read_offset.min(size.saturating_sub(1));
         let slot = self
-            .slot(infohash, &handle, index, Prio::Playhead, offset)
+            .slot(infohash, reader, &handle, index, Prio::Playhead, offset)
             .await?;
         let before = slot.cursor();
         let jump = seek || offset < before.saturating_sub(window::BEHIND) || offset > before.saturating_add(window::AHEAD);
@@ -816,8 +817,8 @@ impl Engine {
             let slots: Vec<(Prio, &Arc<slots::StreamSlot>)> = entry
                 .slots
                 .iter()
-                .filter(|((slot_index, _), _)| *slot_index == index)
-                .map(|((_, prio), slot)| (*prio, slot))
+                .filter(|((_, slot_index, _), _)| *slot_index == index)
+                .map(|((_, _, prio), slot)| (*prio, slot))
                 .collect();
             let starting = slots.iter().any(|(prio, slot)| {
                 *prio == Prio::Playhead && slot.since_hint().is_some_and(|since| since < window::STARTUP)
@@ -884,9 +885,15 @@ impl Engine {
             let Some(entry) = map.get(infohash) else { return };
             let Some(index) = entry.selected_file else { return };
             let leased = !entry.leases.is_empty();
-            let playhead = entry.slots.get(&(index, Prio::Playhead)).cloned();
-            let quiet = match &playhead {
-                Some(slot) => slot.since_moved() >= fill::QUIET && slot.idle_for() >= fill::QUIET,
+            let playheads: Vec<&Arc<slots::StreamSlot>> = entry
+                .slots
+                .iter()
+                .filter(|((_, slot_index, prio), _)| *slot_index == index && *prio == Prio::Playhead)
+                .map(|(_, slot)| slot)
+                .collect();
+            let playhead = playheads.iter().min_by_key(|slot| slot.since_moved()).map(|slot| Arc::clone(slot));
+            let quiet = match playhead {
+                Some(_) => playheads.iter().all(|slot| slot.since_moved() >= fill::QUIET && slot.idle_for() >= fill::QUIET),
                 None => entry.last_active.elapsed() >= fill::QUIET,
             };
             (index, entry.fill, playhead, quiet, leased)
