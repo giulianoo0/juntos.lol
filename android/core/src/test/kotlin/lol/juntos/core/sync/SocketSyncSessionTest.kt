@@ -182,6 +182,17 @@ class SocketSyncSessionTest {
     }
 
     @Test
+    fun `a full room is tried again only after the long wait`() {
+        session(timing = SyncTiming(heartbeatMs = 50, reconnectMinMs = 10, reconnectMaxMs = 40, crowdedRetryMs = 1_500))
+        frame("hello")
+        val first = ends.poll(5, TimeUnit.SECONDS)!!
+        first.send("""{"type":"error","error":"too_many_connections"}""")
+        first.close(1000, null)
+        assertEquals(null, frames.poll(800, TimeUnit.MILLISECONDS))
+        frame("hello")
+    }
+
+    @Test
     fun `leaving says goodbye before the socket closes`() {
         val session = seated()
         session.leave()

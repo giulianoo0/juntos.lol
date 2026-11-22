@@ -59,6 +59,7 @@ data class SyncTiming(
     val deadAfterMs: Long = 15_000,
     val reconnectMinMs: Long = 500,
     val reconnectMaxMs: Long = 8_000,
+    val crowdedRetryMs: Long = 20_000,
 )
 
 /** web/src/player/useSync.ts on OkHttp: one member's socket to /ws/rooms/{id}. */
@@ -91,6 +92,8 @@ class SocketSyncSession(
     private var attempt = 0
     // The door said no, or we are gone: nothing reconnects.
     private var halted = false
+    // Turned away for being one socket too many: the next try waits, as the site does.
+    private var crowded = false
     private var unansweredSince: Long? = null
     private var retry: Job? = null
     private val pendingChat = ArrayDeque<String>()
@@ -300,6 +303,7 @@ class SocketSyncSession(
             "room_gone" -> end(SyncEvent.RoomGone)
             "kicked" -> end(SyncEvent.Kicked)
             "replaced" -> end(SyncEvent.Replaced)
+            "room_full", "lobby_full", "too_many_connections" -> crowded = true
         }
     }
 
@@ -327,7 +331,8 @@ class SocketSyncSession(
         _state.update { it.copy(connection = Connection.Reconnecting) }
         // Refused at the upgrade: the day's check ran out, or the room is no more.
         if (!wasOpen && status == 403) human?.forget()
-        val backoff = min(timing.reconnectMinMs shl min(attempt, 16), timing.reconnectMaxMs)
+        val backoff = if (crowded) timing.crowdedRetryMs else min(timing.reconnectMinMs shl min(attempt, 16), timing.reconnectMaxMs)
+        crowded = false
         attempt += 1
         retry = scope.launch {
             delay((backoff * (0.75 + random.nextDouble() * 0.5)).toLong())
