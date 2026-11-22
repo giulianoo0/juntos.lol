@@ -138,3 +138,36 @@ func (s dataSources) report(ctx context.Context) (*dataReport, error) {
 	}
 	return report, nil
 }
+
+// liveFresh is how long one /api/live answer serves everyone who asks.
+const liveFresh = 10 * time.Second
+
+type liveReport struct {
+	Rooms   *int `json:"rooms,omitempty"`
+	Members int  `json:"members"`
+}
+
+// serveLive answers GET /api/live, how many rooms are open and how many
+// people are in them, from a copy at most liveFresh old: the census walks
+// every room in the store.
+func serveLive(live func() (rooms, members int), rooms *room.Store) gin.HandlerFunc {
+	var mu stdsync.Mutex
+	var cached liveReport
+	var at time.Time
+	return func(c *gin.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		if at.IsZero() || time.Since(at) > liveFresh {
+			_, members := live()
+			cached = liveReport{Members: members}
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+			census, err := rooms.Census(ctx)
+			cancel()
+			if err == nil {
+				cached.Rooms = &census.Total
+				at = time.Now()
+			}
+		}
+		c.JSON(http.StatusOK, cached)
+	}
+}

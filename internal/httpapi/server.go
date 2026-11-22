@@ -146,15 +146,7 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 			roomGate = TVOrHuman(options.tv.Devices, roomGate)
 		}
 		r.GET("/ws/rooms/:id", roomGate, hub.HandleWS)
-		r.GET("/api/live", func(c *gin.Context) {
-			_, members := hub.Live()
-			census, err := store.Census(c.Request.Context())
-			if err != nil {
-				c.JSON(http.StatusOK, gin.H{"members": members})
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{"rooms": census.Total, "members": members})
-		})
+		r.GET("/api/live", serveLive(hub.Live, store))
 	}
 	if options.workerLink != nil {
 		r.GET("/ws/worker-link", workerLinkGate(cfg.BehindCloudflare), options.workerLink)
