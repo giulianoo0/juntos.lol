@@ -107,9 +107,19 @@ impl NonceStore {
     }
 }
 
+/// Writes owner-only: the identity holds the worker's private key.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(data)?;
+    file.sync_all()?;
     std::fs::rename(&tmp, path)
 }
 
@@ -209,5 +219,15 @@ mod tests {
         assert!(verify(&domain_envelope(&job("w1", "d2"), &key, crate::ticket::TICKET_DOMAIN), &vk, "w1", &nonces, true).is_err(), "ticket domain");
         assert!(verify(&domain_envelope(&job("w1", "d3"), &key, JOB_DOMAIN), &vk, "w1", &nonces, true).is_ok());
         let _ = std::fs::remove_file(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("ssw-perm-{}.json", std::process::id()));
+        write_atomic(&path, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_file(&path);
     }
 }

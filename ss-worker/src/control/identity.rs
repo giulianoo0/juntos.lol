@@ -19,17 +19,24 @@ pub struct Identity {
 impl Identity {
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if let Ok(raw) = std::fs::read_to_string(path) {
+            #[cfg(unix)]
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
             return serde_json::from_str(&raw).context("identity.json");
         }
         Self::fresh(path)
     }
 
-    /// A new keypair with no id and no server key yet, written over
-    /// whatever was on disk. A hello signed by this asks to enroll, so
-    /// only the enrollment token can get it admitted.
+    /// A new keypair with no id, written over whatever was on disk. A hello
+    /// signed by this asks to enroll, so only the enrollment token can get it
+    /// admitted. The server key pinned so far is kept: a refusal is no reason
+    /// to trust whoever answers next.
     pub fn fresh(path: &Path) -> anyhow::Result<Self> {
+        let pinned = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .and_then(|old| old.server_pubkey);
         let key = SigningKey::generate(&mut rand::thread_rng());
-        let id = Self { worker_id: String::new(), secret_key: B64.encode(key.to_bytes()), server_pubkey: None };
+        let id = Self { worker_id: String::new(), secret_key: B64.encode(key.to_bytes()), server_pubkey: pinned };
         id.save(path)?;
         Ok(id)
     }
