@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -19,13 +20,22 @@ import (
 // From then on the link carries heartbeats up and signed jobs down.
 
 const (
-	helloTimeout  = 15 * time.Second
+	helloTimeout  = 10 * time.Second
+	helloBytes    = 8 << 10
 	writeTimeout  = 10 * time.Second
 	readTimeout   = 45 * time.Second
 	helloSkew     = 2 * time.Minute
 	resultTimeout = 120 * time.Second
 	maxFrameBytes = 4 << 20
+	// Links not admitted yet: per address and in all. Each one is a socket
+	// held open on nothing but a promise to say hello.
+	maxUnadmittedPerIP = 4
+	maxUnadmitted      = 64
 )
+
+// ClientIPKey is where the route in front of HandleLink leaves the caller's
+// address; without it the socket's peer is used.
+const ClientIPKey = "ss.clientIP"
 
 type hello struct {
 	Type            string `json:"type"`
@@ -71,6 +81,10 @@ type Hub struct {
 	secret   string
 	upgrader websocket.Upgrader
 	onBeat   func(workerID string, hb Heartbeat)
+
+	waiting     sync.Mutex
+	unadmitted  map[string]int
+	unadmittedN int
 }
 
 func NewHub(registry *Registry, signer *Signer, enrollmentSecret string) *Hub {
@@ -78,7 +92,9 @@ func NewHub(registry *Registry, signer *Signer, enrollmentSecret string) *Hub {
 		registry: registry,
 		signer:   signer,
 		secret:   enrollmentSecret,
-		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		// A worker sends no Origin; a page that tries to open the link does.
+		upgrader:   websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }},
+		unadmitted: map[string]int{},
 	}
 }
 
@@ -98,28 +114,66 @@ func (h *Hub) HandleLink(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	conn, err := h.upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
+	ip := c.GetString(ClientIPKey)
+	if ip == "" {
+		ip, _, _ = net.SplitHostPort(c.Request.RemoteAddr)
+	}
+	if !h.enter(ip) {
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too_many_links"})
 		return
 	}
-	go h.serve(conn)
+	conn, err := h.upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		h.leave(ip)
+		return
+	}
+	go h.serve(conn, ip)
 }
 
-func (h *Hub) serve(conn *websocket.Conn) {
+func (h *Hub) enter(ip string) bool {
+	h.waiting.Lock()
+	defer h.waiting.Unlock()
+	if h.unadmittedN >= maxUnadmitted || h.unadmitted[ip] >= maxUnadmittedPerIP {
+		return false
+	}
+	h.unadmitted[ip]++
+	h.unadmittedN++
+	return true
+}
+
+func (h *Hub) leave(ip string) {
+	h.waiting.Lock()
+	defer h.waiting.Unlock()
+	if h.unadmitted[ip]--; h.unadmitted[ip] <= 0 {
+		delete(h.unadmitted, ip)
+	}
+	h.unadmittedN--
+}
+
+func (h *Hub) serve(conn *websocket.Conn, ip string) {
 	ctx := context.Background()
 	defer conn.Close()
-	conn.SetReadLimit(maxFrameBytes)
+	waiting := true
+	defer func() {
+		if waiting {
+			h.leave(ip)
+		}
+	}()
+	conn.SetReadLimit(helloBytes)
 	_ = conn.SetReadDeadline(time.Now().Add(helloTimeout))
 	var hi hello
 	if err := conn.ReadJSON(&hi); err != nil || hi.Type != "hello" {
 		return
 	}
 	workerID, err := h.admit(ctx, hi)
+	waiting = false
+	h.leave(ip)
 	if err != nil {
 		slog.Warn("worker link refused", "error", err, "worker", hi.WorkerID)
 		_ = conn.WriteJSON(gin.H{"type": "reject", "error": err.Error()})
 		return
 	}
+	conn.SetReadLimit(maxFrameBytes)
 	l := &link{workerID: workerID, conn: conn, send: make(chan []byte, 64), pending: map[string]chan Result{}, closed: make(chan struct{})}
 	h.registry.Attach(ctx, workerID, hi.PubKey, hi.PublicBase, l)
 	defer h.registry.Detach(workerID, l)
