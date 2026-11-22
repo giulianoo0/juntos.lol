@@ -133,9 +133,12 @@ type startRequest struct {
 	Preferred []string `json:"preferred"`
 }
 
-// cleanTrackers keeps only udp/http/https trackers and never an IP literal in a
-// non-public range, since the worker announces to whatever the signed job names.
-// Hostnames pass as written: DNS resolves on the worker, out of reach from here.
+// cleanTrackers keeps only udp/http/https trackers on public hosts, since the
+// worker announces to whatever the signed job names. An IP literal must be a
+// public address; a name must look public: no single label (compose
+// services), localhost or internal suffix, and nothing numeric that a URL
+// parser would turn into an address (127.1, 2130706433, 0x7f.1). What a
+// public name resolves to is the worker's to check.
 func cleanTrackers(in []string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	for _, raw := range in {
@@ -152,11 +155,15 @@ func cleanTrackers(in []string) ([]string, error) {
 		if host == "" {
 			continue
 		}
+		if u.User != nil {
+			return nil, fmt.Errorf("tracker %q carries credentials", raw)
+		}
 		if ip, err := netip.ParseAddr(host); err == nil {
-			ip = ip.Unmap()
-			if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+			if !worker.PublicAddr(ip) {
 				return nil, fmt.Errorf("tracker %q does not point at a public address", raw)
 			}
+		} else if err := worker.CheckPublicHostname(host); err != nil {
+			return nil, fmt.Errorf("tracker %q: %w", raw, err)
 		}
 		out = append(out, u.String())
 	}
