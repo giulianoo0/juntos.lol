@@ -143,6 +143,8 @@ pub fn ffmpeg_args(selection: &Selection, proxy: Option<&str>) -> Vec<String> {
         }
         args.extend(
             [
+                "-protocol_whitelist",
+                "https,http,tls,tcp,crypto",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
