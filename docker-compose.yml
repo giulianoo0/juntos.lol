@@ -72,7 +72,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --maxmemory-policy volatile-ttl
+    # A ceiling so a full Redis refuses writes instead of taking the host
+    # (and Postgres and the app) down with it.
+    command: redis-server --maxmemory ${REDIS_MAXMEMORY:-768mb} --maxmemory-policy volatile-ttl
 
   # What must outlive a restart: accounts, friends, history, sign-ins and the
   # enrolled workers. Rooms stay in Redis. Not published: only the app and
