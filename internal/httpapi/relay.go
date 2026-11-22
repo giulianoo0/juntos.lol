@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -48,4 +49,27 @@ func RegisterRelayRoute(r gin.IRoutes, service *worker.Service) {
 		}
 		proxy.ServeHTTP(c.Writer, c.Request)
 	})
+}
+
+// redactRelayPath hides the ticket of a relayed data-plane path,
+// /relay/{worker}/v1/{route}/{ticket}[/...], which is a bearer credential.
+func redactRelayPath(path string) string {
+	if !strings.HasPrefix(path, "/relay/") {
+		return path
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) > 5 && parts[3] == "v1" {
+		parts[5] = "[ticket]"
+		return strings.Join(parts, "/")
+	}
+	if len(parts) > 3 {
+		return strings.Join(parts[:3], "/") + "/[redacted]"
+	}
+	return path
+}
+
+func accessLogLine(param gin.LogFormatterParams) string {
+	return fmt.Sprintf("[GIN] %v | %3d | %13v | %15s | %-7s %#v\n%s",
+		param.TimeStamp.Format("2006/01/02 - 15:04:05"), param.StatusCode, param.Latency,
+		param.ClientIP, param.Method, redactRelayPath(param.Path), param.ErrorMessage)
 }

@@ -34,9 +34,64 @@ pub struct AppState {
     pub probe_spent: Mutex<HashMap<String, (usize, u64)>>,
     pub metrics: Arc<Metrics>,
     pub remux: parking_lot::RwLock<Option<Arc<ss_remux::Remux>>>,
+    pub readers: Arc<ReaderLimits>,
+}
+
+pub const READERS_PER_TICKET: usize = 4;
+pub const READERS_PER_ROOM: usize = 8;
+
+/// Open readers per ticket and per room, so one ticket cannot hold every
+/// permit of the engine's shared reader pool.
+#[derive(Default)]
+pub struct ReaderLimits {
+    open: Mutex<HashMap<String, usize>>,
+}
+
+pub struct ReaderGuard {
+    limits: Arc<ReaderLimits>,
+    keys: [String; 2],
+}
+
+impl ReaderLimits {
+    pub fn try_take(self: &Arc<Self>, ticket: &Ticket) -> Option<ReaderGuard> {
+        let keys = [format!("t:{}", ticket.jti), format!("r:{}", ticket.room_id)];
+        let mut open = self.open.lock();
+        let held = |k: &str| open.get(k).copied().unwrap_or(0);
+        if held(&keys[0]) >= READERS_PER_TICKET || held(&keys[1]) >= READERS_PER_ROOM {
+            return None;
+        }
+        for key in &keys {
+            *open.entry(key.clone()).or_default() += 1;
+        }
+        drop(open);
+        Some(ReaderGuard { limits: self.clone(), keys })
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        let mut open = self.limits.open.lock();
+        for key in &self.keys {
+            if let Some(n) = open.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    open.remove(key);
+                }
+            }
+        }
+    }
 }
 
 impl AppState {
+    /// The ticket, or the refusal to answer with; why it failed stays in the log.
+    #[allow(clippy::result_large_err)]
+    pub fn ticket(&self, raw: &str) -> Result<Ticket, Response> {
+        self.verify(raw).map_err(|e| {
+            tracing::debug!(error = %format!("{e:#}"), "ticket refused");
+            fail(StatusCode::UNAUTHORIZED, "*", "invalid ticket")
+        })
+    }
+
     pub fn verify(&self, raw: &str) -> anyhow::Result<Ticket> {
         let key = self
             .server_key
@@ -103,6 +158,12 @@ pub fn fail(status: StatusCode, audience: &str, detail: &str) -> Response {
     response
 }
 
+/// A failure whose detail is for the log, not the client.
+pub fn unavailable(status: StatusCode, audience: &str, what: &str, error: &anyhow::Error) -> Response {
+    tracing::info!(error = %format!("{error:#}"), what, "request failed");
+    fail(status, audience, what)
+}
+
 pub fn ok_json(audience: &str, value: serde_json::Value) -> Response {
     let mut response = (
         StatusCode::OK,
@@ -158,9 +219,9 @@ async fn probe(
     Path(ticket): Path<String>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     let bytes = query
         .get("bytes")
@@ -187,10 +248,8 @@ async fn probe(
     response
 }
 
-async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    let snapshot = state.engine.snapshot();
-    (StatusCode::OK, serde_json::json!({ "ok": true, "torrents": snapshot.torrents.len(), "leases": snapshot.leases }).to_string())
-        .into_response()
+async fn healthz() -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], r#"{"ok":true}"#).into_response()
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -315,6 +374,31 @@ mod tests {
     use super::range::parse_range;
     use super::spend_probe_budget;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn one_ticket_cannot_take_every_reader() {
+        let limits = std::sync::Arc::new(super::ReaderLimits::default());
+        let ticket = |jti: &str, room: &str| crate::ticket::Ticket {
+            room_id: room.into(),
+            infohash: "a".repeat(40),
+            file_index: 0,
+            audience: "*".into(),
+            worker_id: "w".into(),
+            exp: 0,
+            jti: jti.into(),
+        };
+        let held: Vec<_> = (0..super::READERS_PER_TICKET).map(|_| limits.try_take(&ticket("j1", "r1")).unwrap()).collect();
+        assert!(limits.try_take(&ticket("j1", "r1")).is_none(), "ticket cap");
+        let more: Vec<_> = (0..super::READERS_PER_ROOM - super::READERS_PER_TICKET)
+            .map(|i| limits.try_take(&ticket(&format!("j{}", i + 2), "r1")).unwrap())
+            .collect();
+        assert!(limits.try_take(&ticket("j9", "r1")).is_none(), "room cap");
+        assert!(limits.try_take(&ticket("j9", "r2")).is_some(), "another room reads");
+        drop(held);
+        assert!(limits.try_take(&ticket("j1", "r1")).is_some(), "freed on drop");
+        drop(more);
+        assert!(limits.open.lock().is_empty());
+    }
 
     #[test]
     fn probe_budget_is_per_ticket_and_lifetime() {

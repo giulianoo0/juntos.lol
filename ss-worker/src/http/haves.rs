@@ -9,9 +9,9 @@ use super::{fail, AppState};
 /// GET /v1/t/{ticket}/haves: the raw piece bitfield, for the buffered
 /// ranges bar. Piece count and length ride in headers.
 pub async fn get(State(state): State<Arc<AppState>>, Path(ticket): Path<String>) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     match state.engine.haves(&ticket.infohash) {
         Ok((bits, total, piece_len)) => {
@@ -28,6 +28,6 @@ pub async fn get(State(state): State<Arc<AppState>>, Path(ticket): Path<String>)
             super::cors::apply(&mut response, &ticket.audience);
             response
         }
-        Err(e) => fail(StatusCode::SERVICE_UNAVAILABLE, &ticket.audience, &format!("{e:#}")),
+        Err(e) => super::unavailable(StatusCode::SERVICE_UNAVAILABLE, &ticket.audience, "haves", &e),
     }
 }

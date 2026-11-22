@@ -78,8 +78,9 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 		apply(&options)
 	}
 	r := gin.New()
-	// Query strings carry claims and OAuth codes: the access log keeps the path.
-	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
+	// Query strings carry claims and OAuth codes: the access log keeps the
+	// path, and a relayed path without its ticket.
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true, Formatter: accessLogLine}), gin.Recovery())
 	if err := r.SetTrustedProxies(nil); err != nil {
 		panic("configure trusted proxies: " + err.Error())
 	}

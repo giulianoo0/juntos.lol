@@ -10,9 +10,9 @@ use crate::engine::{Prio, MAX_SIDECAR};
 /// GET /v1/file/{ticket}/{index}: a sidecar subtitle beside the ticket's
 /// video, whole. Capped small; anything bigger is not a subtitle.
 pub async fn get(State(state): State<Arc<AppState>>, Path((ticket, index)): Path<(String, usize)>) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     let aud = ticket.audience.clone();
     let (size, name) = match (
@@ -25,9 +25,12 @@ pub async fn get(State(state): State<Arc<AppState>>, Path((ticket, index)): Path
     if size == 0 || size > MAX_SIDECAR || !crate::engine::is_sidecar(&name, size) {
         return fail(StatusCode::FORBIDDEN, &aud, "not a sidecar");
     }
+    let Some(_reading) = state.readers.try_take(&ticket) else {
+        return fail(StatusCode::TOO_MANY_REQUESTS, &aud, "too many reads");
+    };
     let mut reader = match state.engine.open(&ticket.infohash, &ticket.room_id, index, 0, Prio::Head).await {
         Ok(r) => r,
-        Err(e) => return fail(StatusCode::SERVICE_UNAVAILABLE, &aud, &format!("open: {e:#}")),
+        Err(e) => return super::unavailable(StatusCode::SERVICE_UNAVAILABLE, &aud, "unavailable", &e),
     };
     let mut out = Vec::with_capacity(size as usize);
     let mut buf = vec![0u8; 256 * 1024];
@@ -37,7 +40,7 @@ pub async fn get(State(state): State<Arc<AppState>>, Path((ticket, index)): Path
         match read {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
-            Ok(Err(e)) => return fail(StatusCode::SERVICE_UNAVAILABLE, &aud, &format!("read: {e:#}")),
+            Ok(Err(e)) => return super::unavailable(StatusCode::SERVICE_UNAVAILABLE, &aud, "unavailable", &e),
             Err(_) => return fail(StatusCode::GATEWAY_TIMEOUT, &aud, "waiting on the swarm"),
         }
     }
