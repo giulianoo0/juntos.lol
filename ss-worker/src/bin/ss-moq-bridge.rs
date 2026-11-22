@@ -8,9 +8,14 @@
 // a viewer sees only the broadcasts under its room's base. A ticket that
 // also names a publish relay and a path lets its holder write that one
 // broadcast, handed on through a QUIC session of its own.
+//
+// The WebSocket upgrade is read here first, under a deadline and a cap on
+// connections per address, then handed to moq-native on loopback: its
+// listener finishes one upgrade before it takes the next, so one peer that
+// never finished its request held every other viewer at the door.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +25,21 @@ use base64::Engine;
 use parking_lot::Mutex;
 use ring::hmac;
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tracing_subscriber::EnvFilter;
 
 // A viewer can ask for a screen moments before the relay's announce reaches us.
 const ANNOUNCE_WAIT: Duration = Duration::from_secs(8);
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_HEAD: usize = 16 * 1024;
+// A household of iPhones behind one address, each with a screen, the call and a live.
+const CONNECTIONS_PER_SOURCE: usize = 48;
+const CONNECTIONS: usize = 4096;
+const SESSIONS_PER_SOURCE: usize = 32;
+// One member watches the screens, the call and the live, and briefly holds a
+// second of each while reconnecting.
+const SESSIONS_PER_HOLDER: usize = 8;
 
 #[derive(Deserialize)]
 struct Ticket {
@@ -39,6 +55,9 @@ struct Ticket {
     /// The one broadcast that member may write.
     #[serde(default)]
     w: Option<String>,
+    /// The member the server signed it for.
+    #[serde(default)]
+    m: Option<String>,
 }
 
 impl Ticket {
@@ -52,13 +71,127 @@ impl Ticket {
     }
 }
 
+/// Counts what each key holds open, and refuses a key past its cap.
+#[derive(Clone, Default)]
+struct Seats(Arc<Mutex<HashMap<String, usize>>>);
+
+struct Seat {
+    seats: Seats,
+    keys: Vec<String>,
+}
+
+impl Seats {
+    fn take(&self, wanted: &[(String, usize)]) -> Option<Seat> {
+        let mut held = self.0.lock();
+        if wanted.iter().any(|(key, cap)| held.get(key).copied().unwrap_or(0) >= *cap) {
+            return None;
+        }
+        for (key, _) in wanted {
+            *held.entry(key.clone()).or_default() += 1;
+        }
+        Some(Seat { seats: self.clone(), keys: wanted.iter().map(|(key, _)| key.clone()).collect() })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut held = self.seats.0.lock();
+        for key in &self.keys {
+            if let Some(count) = held.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    held.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// An address as a source: IPv6 hands out whole /64s, so that is one.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::from(octets)
+        }
+        v4 => v4,
+    }
+}
+
+/// The request head with the peer's source added to its query, the last
+/// `peer` the bridge reads, so one the browser sent changes nothing.
+fn tag_peer(head: &[u8], peer: IpAddr) -> Option<Vec<u8>> {
+    let end = head.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&head[..end]).ok()?;
+    let mut parts = line.splitn(3, ' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    let joint = if target.contains('?') { '&' } else { '?' };
+    let mut out = format!("{method} {target}{joint}peer={peer} {version}").into_bytes();
+    out.extend_from_slice(&head[end..]);
+    Some(out)
+}
+
+async fn front(public: TcpListener, inner: SocketAddr) {
+    let seats = Seats::default();
+    loop {
+        let (client, peer) = match public.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                tracing::warn!(%err, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let from = source(peer.ip());
+        let Some(seat) = seats.take(&[(from.to_string(), CONNECTIONS_PER_SOURCE), (String::new(), CONNECTIONS)]) else {
+            tracing::debug!(%from, "too many connections");
+            continue;
+        };
+        tokio::spawn(async move {
+            let _seat = seat;
+            if let Err(err) = splice(client, from, inner).await {
+                tracing::debug!(%err, "connection dropped at the door");
+            }
+        });
+    }
+}
+
+async fn splice(mut client: TcpStream, from: IpAddr, inner: SocketAddr) -> anyhow::Result<()> {
+    let mut head = Vec::with_capacity(2048);
+    tokio::time::timeout(HEAD_DEADLINE, async {
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = client.read(&mut buf).await?;
+            anyhow::ensure!(n > 0, "closed before its request");
+            head.extend_from_slice(&buf[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(());
+            }
+            anyhow::ensure!(head.len() <= MAX_HEAD, "request head too large");
+        }
+    })
+    .await
+    .context("request head deadline")??;
+    let head = tag_peer(&head, from).context("malformed request line")?;
+    let mut upstream = TcpStream::connect(inner).await?;
+    client.set_nodelay(true)?;
+    upstream.set_nodelay(true)?;
+    upstream.write_all(&head).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 fn verify(key: &hmac::Key, ticket: &str) -> Option<Ticket> {
     let (payload, sig) = ticket.split_once('.')?;
     let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
     hmac::verify(key, payload.as_bytes(), &sig).ok()?;
     let ticket: Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    (ticket.e > now && !ticket.b.is_empty()).then_some(ticket)
+    (ticket.e > now_secs() && !ticket.b.is_empty()).then_some(ticket)
 }
 
 struct Upstream {
@@ -130,18 +263,35 @@ async fn main() -> anyhow::Result<()> {
     // a loopback qmux port nobody dials keeps it from opening QUIC on 443.
     let mut server_config = moq_native::ServerConfig::default();
     server_config.tcp.bind = Some("127.0.0.1:0".parse().expect("loopback address"));
-    let listener = moq_native::websocket::Listener::bind(addr).await.context("bind")?;
+    let listener = moq_native::websocket::Listener::bind("127.0.0.1:0".parse().expect("loopback address"))
+        .await
+        .context("bind loopback")?;
+    let inner = listener.local_addr().context("loopback address")?;
+    let public = TcpListener::bind(addr).await.context("bind")?;
+    tokio::spawn(front(public, inner));
     let mut server = server_config.init().context("moq server")?.with_websocket(listener);
     tracing::info!(%addr, "bridge listening");
+    let sessions = Seats::default();
 
     while let Some(request) = server.accept().await {
-        let ticket = request
-            .url()
-            .and_then(|url| url.query_pairs().find(|(name, _)| name == "t").map(|(_, value)| value.into_owned()))
-            .and_then(|ticket| verify(&key, &ticket));
+        let query = |wanted: &str| {
+            request.url().and_then(|url| url.query_pairs().filter(|(name, _)| name == wanted).last().map(|(_, value)| value.into_owned()))
+        };
+        let raw = query("t");
+        let peer = query("peer").unwrap_or_default();
+        let ticket = raw.as_deref().and_then(|ticket| verify(&key, ticket));
         let Some((ticket, relay)) = ticket.and_then(|ticket| ticket.u.parse::<url::Url>().ok().map(|relay| (ticket, relay))) else {
             tracing::debug!("viewer without a valid ticket");
             tokio::spawn(request.close(403));
+            continue;
+        };
+        let holder = match &ticket.m {
+            Some(member) => format!("{}/{member}", ticket.b),
+            None => raw.unwrap_or_default(),
+        };
+        let Some(seat) = sessions.take(&[(peer, SESSIONS_PER_SOURCE), (holder, SESSIONS_PER_HOLDER)]) else {
+            tracing::debug!("too many sessions");
+            tokio::spawn(request.close(429));
             continue;
         };
         let held = upstream(&client, &upstreams, &relay);
@@ -161,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
             forward = Some((client.clone().with_publisher(local.consume()).reconnect(relay), path));
         }
         tokio::spawn(async move {
+            let _seat = seat;
             let room = ticket.b.split('/').nth(1).unwrap_or("").to_owned();
             match request.ok().await {
                 Ok(session) => {
@@ -168,8 +319,16 @@ async fn main() -> anyhow::Result<()> {
                         Some((_, path)) => tracing::info!(%room, broadcast = path.rsplit('/').next().unwrap_or(""), "publisher connected"),
                         None => tracing::info!(%room, "viewer connected"),
                     }
-                    let reason = session.closed().await;
-                    tracing::info!(%reason, "viewer left");
+                    // The ticket opens a session only while it lasts: the
+                    // client fetches a new one and reconnects with it.
+                    let left = Duration::from_secs(ticket.e.saturating_sub(now_secs()));
+                    tokio::select! {
+                        reason = session.closed() => tracing::info!(%reason, "viewer left"),
+                        _ = tokio::time::sleep(left) => {
+                            session.abort(moq_net::Error::Cancel);
+                            tracing::info!(%room, "ticket expired");
+                        }
+                    }
                 }
                 Err(err) => tracing::debug!(%err, "handshake failed"),
             }
@@ -211,6 +370,26 @@ mod tests {
         assert!(elsewhere.write().is_none());
         let watching = open(r#"{"b":"juntos/ROOM/secret","u":"https://relay/sub","e":99999999999}"#);
         assert!(watching.write().is_none());
+    }
+
+    #[test]
+    fn the_door_tags_the_request_with_its_source() {
+        let head = b"GET /?t=abc&peer=9.9.9.9 HTTP/1.1\r\nHost: b\r\n\r\n";
+        let tagged = tag_peer(head, "10.0.0.1".parse().unwrap()).unwrap();
+        assert!(tagged.starts_with(b"GET /?t=abc&peer=9.9.9.9&peer=10.0.0.1 HTTP/1.1\r\nHost: b"));
+        let bare = tag_peer(b"GET / HTTP/1.1\r\n\r\n", source("2001:db8::7".parse().unwrap())).unwrap();
+        assert!(bare.starts_with(b"GET /?peer=2001:db8:: HTTP/1.1"));
+    }
+
+    #[test]
+    fn seats_cap_every_key_they_take() {
+        let seats = Seats::default();
+        let first = seats.take(&[("ip".into(), 2), ("m1".into(), 1)]).unwrap();
+        assert!(seats.take(&[("ip".into(), 2), ("m1".into(), 1)]).is_none());
+        let _other = seats.take(&[("ip".into(), 2), ("m2".into(), 1)]).unwrap();
+        assert!(seats.take(&[("ip".into(), 2), ("m3".into(), 1)]).is_none());
+        drop(first);
+        assert!(seats.take(&[("ip".into(), 2), ("m1".into(), 1)]).is_some());
     }
 
     #[test]
