@@ -213,6 +213,7 @@ func (h *Hub) serve(conn *websocket.Conn, ip string) {
 			if json.Unmarshal(raw, &hb) != nil {
 				continue
 			}
+			hb.clamp()
 			if !h.registry.Observe(ctx, workerID, l, hb) {
 				return
 			}
@@ -226,6 +227,7 @@ func (h *Hub) serve(conn *websocket.Conn, ip string) {
 			if json.Unmarshal(raw, &result) != nil {
 				continue
 			}
+			result.clamp()
 			result.Raw = raw
 			l.deliver(result)
 		}
