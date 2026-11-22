@@ -61,12 +61,12 @@ export async function publishSubtitles(
   if (external.length === 0 && !embedded) return
   await Promise.all([
     external.length > 0 ? loadExternalSubtitles(external, collector, input) : Promise.resolve(),
-    embedded ? extractEmbeddedSubtitles(input, collector, roomID, mediaGeneration) : Promise.resolve(),
+    embedded ? extractEmbeddedSubtitles(input, collector, roomID, mediaGeneration, claim) : Promise.resolve(),
   ])
 }
 
 async function extractEmbeddedSubtitles(input: SubtitleSource, collector: SubtitleCollector,
-  roomID: string, mediaGeneration: number): Promise<void> {
+  roomID: string, mediaGeneration: number, claim: Promise<string>): Promise<void> {
   const sentFonts = new Set<string>()
   try {
     const stream = await createMatroskaSubtitleStream()
@@ -106,11 +106,11 @@ async function extractEmbeddedSubtitles(input: SubtitleSource, collector: Subtit
         lastSnapshotAt = Date.now()
         published = true
         collector.publish('embedded', stream.snapshot(), false)
-        void postSubtitleFonts(roomID, mediaGeneration, stream.fonts(), sentFonts)
+        void postSubtitleFonts(roomID, mediaGeneration, stream.fonts(), sentFonts, claim)
       }
     }
     const finalTracks = await stream.finish()
-    await postSubtitleFonts(roomID, mediaGeneration, stream.fonts(), sentFonts)
+    await postSubtitleFonts(roomID, mediaGeneration, stream.fonts(), sentFonts, claim)
     collector.publish('embedded', finalTracks, true)
   } catch (error) {
     console.error('subtitle extraction failed', error)

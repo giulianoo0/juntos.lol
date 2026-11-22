@@ -73,7 +73,7 @@ func RegisterSubtitlesRoute(rg *gin.RouterGroup, store *room.Store, cfg config.C
 	publisher SubtitlePublisher, onSubsStored func(roomID string)) {
 	rg.POST("/rooms/:id/subtitles", storeClientSubtitles(store, cfg, publisher, onSubsStored))
 	rg.POST("/rooms/:id/subtitles/fleet", storeFleetSubtitles(store, cfg, publisher, onSubsStored))
-	rg.POST("/rooms/:id/subtitles/fonts", storeSubtitleFont(store, cfg, publisher, onSubsStored))
+	rg.POST("/rooms/:id/subtitles/fonts", storeSubtitleFont(store, cfg, authorizer, publisher, onSubsStored))
 	rg.POST("/rooms/:id/subtitles/import", importSubtitle(store, cfg, authorizer, publisher, onSubsStored))
 }
 
@@ -273,9 +273,39 @@ var fontExtensions = map[string]struct{}{
 	".ttf": {}, ".otf": {}, ".ttc": {}, ".woff": {}, ".woff2": {},
 }
 
+// Font uploads carry raw bytes, so their proof rides in headers: the
+// producer's claim, or the member who opened the media or holds the controls.
+const (
+	fontClaimHeader      = "X-Media-Claim"
+	fontMemberHeader     = "X-Member-Id"
+	fontCapabilityHeader = "X-Member-Capability"
+)
+
+// authorizeFontUpload answers the refusal itself and returns the room when
+// the request is from whoever produces its media.
+func authorizeFontUpload(c *gin.Context, store *room.Store, authorizer memberAuthorizer, roomID string) (*room.Room, bool) {
+	if claim := c.GetHeader(fontClaimHeader); claim != "" {
+		return authorizeSubtitleClaim(c, store, roomID, claim)
+	}
+	storedRoom, ok := loadLiveRoom(c, store, roomID)
+	if !ok {
+		return nil, false
+	}
+	memberID := c.GetHeader(fontMemberHeader)
+	if memberID == "" || authorizer == nil || !authorizer.AuthorizeMember(roomID, memberID, c.GetHeader(fontCapabilityHeader)) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "member_not_found"})
+		return nil, false
+	}
+	if memberID != storedRoom.SourceMemberID && memberID != storedRoom.ControllerID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "not_producer"})
+		return nil, false
+	}
+	return storedRoom, true
+}
+
 // storeSubtitleFont accepts one font a container attached for its ASS tracks:
 // additive per generation, deduplicated by digest, and never gating media.
-func storeSubtitleFont(store *room.Store, cfg config.Config, publisher SubtitlePublisher,
+func storeSubtitleFont(store *room.Store, cfg config.Config, authorizer memberAuthorizer, publisher SubtitlePublisher,
 	onSubsStored func(roomID string)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roomID := c.Param("id")
@@ -283,7 +313,7 @@ func storeSubtitleFont(store *room.Store, cfg config.Config, publisher SubtitleP
 			c.Status(http.StatusNotFound)
 			return
 		}
-		storedRoom, ok := loadLiveRoom(c, store, roomID)
+		storedRoom, ok := authorizeFontUpload(c, store, authorizer, roomID)
 		if !ok {
 			return
 		}
@@ -303,6 +333,10 @@ func storeSubtitleFont(store *room.Store, cfg config.Config, publisher SubtitleP
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_font"})
 			return
 		}
+		if c.Request.ContentLength > maxSubtitleFontBytes {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "invalid_font"})
+			return
+		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSubtitleFontBytes)
 		body, err := io.ReadAll(c.Request.Body)
 		if err != nil || len(body) == 0 {
@@ -317,27 +351,51 @@ func storeSubtitleFont(store *room.Store, cfg config.Config, publisher SubtitleP
 				return
 			}
 		}
+		ctx := c.Request.Context()
+		generation := storedRoom.MediaGeneration
+		slot, err := store.ReserveSubtitleFont(ctx, roomID, generation, file, maxSubtitleFonts)
+		switch {
+		case err != nil:
+			slog.ErrorContext(ctx, "reserve subtitle font", "room_id", roomID, "error", err)
+			c.Status(http.StatusInternalServerError)
+			return
+		case slot == room.FontSlotFull:
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "too_many_fonts"})
+			return
+		case slot == room.FontSlotHeld:
+			c.JSON(http.StatusOK, gin.H{"subtitleFonts": storedRoom.SubtitleFonts})
+			return
+		}
+		release := func() {
+			if err := store.ReleaseSubtitleFont(context.WithoutCancel(ctx), roomID, generation, file); err != nil {
+				slog.WarnContext(ctx, "release subtitle font slot", "room_id", roomID, "error", err)
+			}
+		}
 
 		subsDir := filepath.Join(cfg.DataDir, "rooms", roomID, "subs")
 		if err := os.MkdirAll(filepath.Join(subsDir, "fonts"), 0o755); err != nil {
+			release()
 			c.Status(http.StatusInternalServerError)
 			return
 		}
 		if err := os.WriteFile(filepath.Join(subsDir, file), body, 0o644); err != nil {
+			release()
 			c.Status(http.StatusInternalServerError)
 			return
 		}
 		if publisher != nil {
-			if err := publisher.PublishSubtitles(c.Request.Context(), roomID, subsDir); err != nil {
-				slog.ErrorContext(c.Request.Context(), "upload subtitle font failed", "room_id", roomID, "error", err)
+			if err := publisher.PublishSubtitles(ctx, roomID, subsDir); err != nil {
+				slog.ErrorContext(ctx, "upload subtitle font failed", "room_id", roomID, "error", err)
+				release()
 				c.Status(http.StatusInternalServerError)
 				return
 			}
 		}
-		fonts, err := store.AddSubtitleFont(c.Request.Context(), roomID, room.SubtitleFont{
+		fonts, err := store.AddSubtitleFont(ctx, roomID, room.SubtitleFont{
 			Name: name, File: file, Size: int64(len(body)),
 		}, maxSubtitleFonts)
 		if err != nil {
+			release()
 			if errors.Is(err, room.ErrNotFound) {
 				c.Status(http.StatusNotFound)
 				return

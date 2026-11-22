@@ -337,7 +337,10 @@ export async function postSubtitleFonts(
   mediaGeneration: number,
   fonts: AttachedFont[],
   alreadySent: Set<string>,
+  claim: Promise<string>,
 ): Promise<void> {
+  if (fonts.every((font) => alreadySent.has(`${font.filename}:${font.data.byteLength}`))) return
+  const held = await claim
   for (const font of fonts) {
     const key = `${font.filename}:${font.data.byteLength}`
     if (alreadySent.has(key)) continue
@@ -346,7 +349,7 @@ export async function postSubtitleFonts(
       const query = `name=${encodeURIComponent(font.filename)}&mediaGeneration=${mediaGeneration}`
       const response = await fetch(`/api/rooms/${encodeURIComponent(roomID)}/subtitles/fonts?${query}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Claim': held },
         body: font.data as unknown as BodyInit,
       })
       if (response.status === 409) return

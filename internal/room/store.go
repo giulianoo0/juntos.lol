@@ -738,6 +738,39 @@ func (s *Store) AddSubtitleFont(ctx context.Context, id string, font SubtitleFon
 	return fonts, nil
 }
 
+func fontSlotsKey(id string, generation int) string {
+	return "room:" + id + ":fonts:" + strconv.Itoa(generation)
+}
+
+// Font slot outcomes from ReserveSubtitleFont.
+const (
+	FontSlotFull = iota
+	FontSlotReserved
+	FontSlotHeld
+)
+
+// ReserveSubtitleFont takes one of a generation's limit font slots for file
+// before its bytes are written, so concurrent uploads cannot pass the limit.
+// A file already holding a slot answers FontSlotHeld.
+func (s *Store) ReserveSubtitleFont(ctx context.Context, id string, generation int, file string, limit int) (int, error) {
+	result, err := s.rdb.Eval(ctx, `
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then return 2 end
+if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('SADD', KEYS[1], ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
+return 1
+`, []string{fontSlotsKey(id, generation)}, file, limit, s.ttl.Milliseconds()).Int64()
+	if err != nil {
+		return FontSlotFull, fmt.Errorf("reserve subtitle font: %w", err)
+	}
+	return int(result), nil
+}
+
+// ReleaseSubtitleFont gives back a slot whose upload failed.
+func (s *Store) ReleaseSubtitleFont(ctx context.Context, id string, generation int, file string) error {
+	return s.rdb.SRem(ctx, fontSlotsKey(id, generation), file).Err()
+}
+
 // SetLive records the live a room is on; nil clears it.
 func (s *Store) SetLive(ctx context.Context, id string, live *LiveInfo) error {
 	if live == nil {
