@@ -43,14 +43,20 @@ type Config struct {
 	// MoqRelayOwner names this deployment in its relays' names. Each server
 	// sweeps only the relays with its own name, so two servers on one account
 	// (production and a laptop) never delete each other's rooms' relays.
-	MoqRelayOwner     string
-	R2AccountID       string
-	R2Bucket          string
-	R2AccessKeyID     string
-	R2SecretAccessKey string
-	R2Endpoint        string
-	R2Insecure        bool
-	MediaPublicURL    string
+	MoqRelayOwner string
+	// MoqMaxRelays caps the relays this deployment keeps alive at once, under
+	// the account's quota; a room past it waits for one to free up.
+	MoqMaxRelays int
+	// ClientMediaMaxObjects caps the distinct objects a room's producers may
+	// have signed over its whole life: every one is a class A write.
+	ClientMediaMaxObjects int64
+	R2AccountID           string
+	R2Bucket              string
+	R2AccessKeyID         string
+	R2SecretAccessKey     string
+	R2Endpoint            string
+	R2Insecure            bool
+	MediaPublicURL        string
 
 	SessionTTLDays         int
 	SessionsPerIPPerHour   int
@@ -162,6 +168,8 @@ func Load() (Config, error) {
 		TorrentConcurrentJobs:  2,
 		TorrentBytesPerDayGB:   60,
 		RoomsPerIPPerHour:      30,
+		MoqMaxRelays:           200,
+		ClientMediaMaxObjects:  300_000,
 		DiscordAPIBase:         "https://discord.com/api/v10",
 		ExtensionBase:          "santamagia.com",
 		ExtensionScheme:        "https",
@@ -186,6 +194,12 @@ func Load() (Config, error) {
 		cfg.DatabaseURL = v
 	}
 	if cfg.MaxUploadMB, err = envInt64("MAX_UPLOAD_MB", cfg.MaxUploadMB); err != nil {
+		return Config{}, err
+	}
+	if cfg.ClientMediaMaxObjects, err = envInt64("CLIENT_MEDIA_MAX_OBJECTS", cfg.ClientMediaMaxObjects); err != nil {
+		return Config{}, err
+	}
+	if cfg.MoqMaxRelays, err = envInt("MOQ_MAX_RELAYS", cfg.MoqMaxRelays); err != nil {
 		return Config{}, err
 	}
 	if cfg.UploadIdleMinutes, err = envInt("UPLOAD_IDLE_MINUTES", cfg.UploadIdleMinutes); err != nil {

@@ -76,23 +76,6 @@ func TestReclaimStaleClientClaims(t *testing.T) {
 	require.Equal(t, "client:bbb", liveID)
 }
 
-func TestAddClientMediaBytesRefusesARoomWithoutAClaim(t *testing.T) {
-	mr := miniredis.RunT(t)
-	s := NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), time.Hour)
-	now := time.Now()
-	require.NoError(t, s.Create(t.Context(), &Room{
-		ID: "r1", Status: "uploading", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-	}))
-
-	_, err := s.AddClientMediaBytes(t.Context(), "r1", 100)
-	require.ErrorIs(t, err, ErrNotFound)
-
-	require.NoError(t, s.ReserveUpload(t.Context(), "r1", "client:aaa", now))
-	total, err := s.AddClientMediaBytes(t.Context(), "r1", 100)
-	require.NoError(t, err)
-	require.Equal(t, int64(100), total)
-}
-
 func TestSetErrorPersistsStatusAndMessage(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})

@@ -494,3 +494,19 @@ func TestALocalCopyNoAppWouldOpenIsRefused(t *testing.T) {
 	require.Equal(t, "first.mkv", got.FileName)
 	require.Nil(t, got.LocalCopy)
 }
+
+func TestASwapRemovesTheReplacedGenerationAndIsPaced(t *testing.T) {
+	cfg := testCfg(t)
+	store := newTestStore(t)
+	e := sourceRoom(t, cfg, store)
+	var removed []int
+	RegisterSourceRoute(e.Group("/api"), store, cfg, testMemberAuthorizer{allowed: true}, SourceHooks{
+		RemoveMedia: func(_ string, generation int) { removed = append(removed, generation) },
+	})
+	body := `{"memberId":"m1","capability":"secret-capability","kind":"upload","fileName":"next.mkv"}`
+	for range maxSwapsPerWindow {
+		require.Equal(t, http.StatusOK, postSource(t, e, "r1", body).Code)
+	}
+	require.Equal(t, http.StatusTooManyRequests, postSource(t, e, "r1", body).Code)
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, removed)
+}
