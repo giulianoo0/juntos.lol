@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,8 +42,16 @@ func postHuman(router http.Handler, token string) *httptest.ResponseRecorder {
 }
 
 func createWith(router http.Handler, cookies ...*http.Cookie) int {
+	return createFrom(router, "", cookies...)
+}
+
+// createFrom opens a room from remoteAddr, or httptest's default address.
+func createFrom(router http.Handler, remoteAddr string, cookies ...*http.Cookie) int {
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/api/rooms", nil)
+	if remoteAddr != "" {
+		request.RemoteAddr = remoteAddr
+	}
 	for _, cookie := range cookies {
 		request.AddCookie(cookie)
 	}
@@ -75,11 +86,50 @@ func TestHumanGateRefusesATokenForAnotherActionOrHost(t *testing.T) {
 
 func TestHumanGateRefusesAForgedOrExpiredCookie(t *testing.T) {
 	router, gate := humanServer(t, siteverifyResult{Success: true, Action: "human", Hostname: "juntos.lol"})
-	valid := gate.sign(time.Now().Add(time.Hour))
+	block := humanBlock("192.0.2.1")
+	valid := gate.sign(time.Now().Add(time.Hour), block)
 	stamp, _, _ := strings.Cut(valid, ".")
 	require.Equal(t, http.StatusForbidden, createWith(router, &http.Cookie{Name: humanCookie, Value: stamp + ".forjado"}))
-	require.Equal(t, http.StatusForbidden, createWith(router, &http.Cookie{Name: humanCookie, Value: gate.sign(time.Now().Add(-time.Minute))}))
+	require.Equal(t, http.StatusForbidden, createWith(router, &http.Cookie{Name: humanCookie, Value: gate.sign(time.Now().Add(-time.Minute), block)}))
 	require.Equal(t, http.StatusCreated, createWith(router, &http.Cookie{Name: humanCookie, Value: valid}))
+}
+
+func TestHumanCookieHoldsOnlyOnTheNetworkThatSolvedIt(t *testing.T) {
+	router, gate := humanServer(t, siteverifyResult{Success: true, Action: "human", Hostname: "juntos.lol"})
+	cookie := postHuman(router, "good").Result().Cookies()[0]
+	require.LessOrEqual(t, time.Until(cookie.Expires), humanTTL)
+
+	require.Equal(t, http.StatusCreated, createFrom(router, "192.0.2.77:4000", cookie), "mesmo /24 segue valendo")
+	require.Equal(t, http.StatusForbidden, createFrom(router, "198.51.100.1:4000", cookie), "outra rede pede o Turnstile de novo")
+
+	v6 := &http.Cookie{Name: humanCookie, Value: gate.sign(time.Now().Add(time.Hour), humanBlock("2001:db8:1:2::9"))}
+	require.Equal(t, http.StatusCreated, createFrom(router, "[2001:db8:1:ffff::1]:4000", v6), "mesmo /48 segue valendo")
+	require.Equal(t, http.StatusForbidden, createFrom(router, "[2001:db8:2::1]:4000", v6))
+
+	stamp, _, _ := strings.Cut(cookie.Value, ".")
+	legacy := &http.Cookie{Name: humanCookie, Value: stamp + "." + legacyMAC(gate, stamp)}
+	require.Equal(t, http.StatusForbidden, createWith(router, legacy), "cookie do formato antigo não vale mais")
+}
+
+func legacyMAC(gate *HumanGate, stamp string) string {
+	mac := hmac.New(sha256.New, gate.key)
+	mac.Write([]byte(stamp))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestHumanVerifyIsThrottledPerAddress(t *testing.T) {
+	router, gate := humanServer(t, siteverifyResult{Success: true, Action: "human", Hostname: "juntos.lol"})
+	calls := 0
+	verify := gate.verify
+	gate.verify = func(ctx context.Context, secret, token, ip string) (siteverifyResult, error) {
+		calls++
+		return verify(ctx, secret, token, ip)
+	}
+	for range humanAttempts {
+		require.Equal(t, http.StatusOK, postHuman(router, "good").Code)
+	}
+	require.Equal(t, http.StatusTooManyRequests, postHuman(router, "good").Code)
+	require.Equal(t, humanAttempts, calls, "o excesso não chega ao siteverify")
 }
 
 func TestNoTurnstileSecretAsksNobody(t *testing.T) {
