@@ -659,7 +659,7 @@ func TestClientMediaPublishAsksTheBucketOnlyAboutSignedNames(t *testing.T) {
 	addUploadingRoom(t, store, "r1")
 	bucket := &countingBucket{Fake: objectstore.NewFake()}
 	e := gin.New()
-	RegisterClientMediaRoutes(e.Group("/api"), store, testCfg(t), bucket, ClientMediaHooks{})
+	RegisterClientMediaRoutes(e.Group("/api"), store, testCfg(t), bucket, nil, ClientMediaHooks{})
 	claim := claimRoom(t, e, "r1")
 	presignNames(t, e, claim, "r1", "cs_0_1.m4s")
 	for _, name := range []string{"cs_0_1.m4s", "cs_0_2.m4s"} {
@@ -683,7 +683,7 @@ func TestClientMediaPresignCapsTheRoomsObjects(t *testing.T) {
 	cfg := testCfg(t)
 	cfg.ClientMediaMaxObjects = 2
 	e := gin.New()
-	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, objectstore.NewFake(), ClientMediaHooks{})
+	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, objectstore.NewFake(), nil, ClientMediaHooks{})
 	claim := claimRoom(t, e, "r1")
 	presignNames(t, e, claim, "r1", "cs_0_1.m4s", "cs_0_2.m4s")
 	presignNames(t, e, claim, "r1", "cs_0_1.m4s")
