@@ -448,6 +448,9 @@ function ConnectedRoom({ roomId, initialRoom, roomName, nickname, initialMedia, 
     if (sync.lastError === 'not_controller') toast(t('room.notController'))
     else if (sync.lastError === 'rate_limited') toast(t('room.rateLimited'))
     else if (sync.lastError === 'producer_left') toast(t('room.producerLeft'))
+    else if (sync.lastError === 'room_full') toast(t('room.full'))
+    else if (sync.lastError === 'lobby_full') toast(t('room.lobbyFull'))
+    else if (sync.lastError === 'too_many_connections') toast(t('room.tooManyConnections'))
   }, [sync.errorSeq, sync.lastError, t, toast])
   const [localSwarm, setLocalSwarm] = useState<TorrentStats | null>(null)
   useEffect(() => {
