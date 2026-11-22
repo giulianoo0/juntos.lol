@@ -17,15 +17,21 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/giulianoo0/ss/internal/clientip"
 	"github.com/giulianoo0/ss/internal/config"
 )
 
 const (
 	humanCookie      = "ss_human"
-	humanTTL         = 24 * time.Hour
+	humanTTL         = 6 * time.Hour
 	humanAction      = "human"
 	maxTurnstileSize = 2048
 	siteverifyURL    = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+	// humanAttempts bounds the tokens one subscriber may spend per
+	// humanAttemptWindow: a person solves one every few hours.
+	humanAttempts      = 6
+	humanAttemptWindow = 10 * time.Minute
+	siteverifyTimeout  = 5 * time.Second
 )
 
 // siteverifyResult is what Turnstile says about one token.
@@ -37,8 +43,9 @@ type siteverifyResult struct {
 }
 
 // HumanGate lets a browser that solved Turnstile open and enter rooms for a
-// day: the token is spent once on POST /api/human, which leaves a signed
-// cookie behind. A nil gate asks nobody.
+// few hours from the network it solved it on: the token is spent once on
+// POST /api/human, which leaves a cookie signed over its expiry and the
+// client's address block behind. A nil gate asks nobody.
 type HumanGate struct {
 	siteKey    string
 	key        []byte
@@ -47,6 +54,7 @@ type HumanGate struct {
 	behindEdge bool
 	secure     bool
 	failures   *windowLimiter
+	attempts   *windowLimiter
 	verify     func(ctx context.Context, secret, token, ip string) (siteverifyResult, error)
 	now        func() time.Time
 }
@@ -64,6 +72,7 @@ func NewHumanGate(cfg config.Config) *HumanGate {
 		behindEdge: cfg.BehindCloudflare,
 		secure:     strings.HasPrefix(cfg.PublicOrigin, "https://"),
 		failures:   newWindowLimiter(10, time.Hour),
+		attempts:   newWindowLimiter(humanAttempts, humanAttemptWindow),
 		verify:     siteverify,
 		now:        time.Now,
 	}
@@ -96,9 +105,14 @@ func (g *HumanGate) Verify(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
-	defer cancel()
 	ip := requestIP(c.Request, g.behindEdge)
+	if !g.attempts.allow(clientip.Subscriber(ip)) {
+		slog.WarnContext(c.Request.Context(), "human check", "result", "throttled")
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_attempts"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), siteverifyTimeout)
+	defer cancel()
 	result, err := g.verify(ctx, g.secret, request.Token, ip)
 	if err != nil || !result.Success || result.Action != humanAction || !slices.Contains(g.hostnames, result.Hostname) {
 		reason := strings.Join(result.ErrorCodes, ",")
@@ -114,7 +128,7 @@ func (g *HumanGate) Verify(c *gin.Context) {
 	expires := g.now().Add(humanTTL)
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     humanCookie,
-		Value:    g.sign(expires),
+		Value:    g.sign(expires, humanBlock(ip)),
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: true,
@@ -142,10 +156,17 @@ func (g *HumanGate) Failure(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func (g *HumanGate) sign(expires time.Time) string {
+// humanBlock is the address block a cookie is good from: wide enough that a
+// phone's rotating IPv6 or a carrier's NAT pool keeps it, narrow enough that
+// one solved check does not travel with a script to other networks.
+func humanBlock(ip string) string {
+	return clientip.Prefix(ip, 24, 48)
+}
+
+func (g *HumanGate) sign(expires time.Time, block string) string {
 	stamp := strconv.FormatInt(expires.Unix(), 10)
 	mac := hmac.New(sha256.New, g.key)
-	mac.Write([]byte(stamp))
+	mac.Write([]byte("v2|" + block + "|" + stamp))
 	return stamp + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
@@ -160,7 +181,8 @@ func (g *HumanGate) refusal(r *http.Request) string {
 	}
 	stamp, _, ok := strings.Cut(cookie.Value, ".")
 	unix, err := strconv.ParseInt(stamp, 10, 64)
-	if !ok || err != nil || !hmac.Equal([]byte(cookie.Value), []byte(g.sign(time.Unix(unix, 0)))) {
+	block := humanBlock(requestIP(r, g.behindEdge))
+	if !ok || err != nil || !hmac.Equal([]byte(cookie.Value), []byte(g.sign(time.Unix(unix, 0), block))) {
 		return "forged"
 	}
 	if !g.now().Before(time.Unix(unix, 0)) {
