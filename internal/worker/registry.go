@@ -264,7 +264,9 @@ func (r *Registry) Snapshot() []Worker {
 type JobRecord struct {
 	ID        string `json:"id"`
 	SessionID string `json:"sessionId"`
-	RoomID    string `json:"roomId,omitempty"`
+	// Client is the address bucket the job was asked from.
+	Client string `json:"client,omitempty"`
+	RoomID string `json:"roomId,omitempty"`
 	// Kind is "" for a torrent and "youtube" for a link the worker resolves;
 	// a YouTube job has no infohash, no lease and no files.
 	Kind       string          `json:"kind,omitempty"`

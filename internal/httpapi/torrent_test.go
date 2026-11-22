@@ -128,3 +128,30 @@ func TestCleanTrackers(t *testing.T) {
 		require.Error(t, err, bad)
 	}
 }
+
+// A dispatch puts a worker to work, so it waits on the same human check as
+// opening a room; the status of what was started does not.
+func TestDispatchRoutesNeedTheHumanCheck(t *testing.T) {
+	_, rdb := newRedis(t)
+	signer, err := worker.LoadOrCreateSigner("")
+	require.NoError(t, err)
+	registry := worker.NewRegistry(rdb, worker.NewMemoryEnrollments())
+	service := &worker.Service{Registry: registry, Hub: worker.NewHub(registry, signer, "secret"), Signer: signer, Blocklist: &worker.Blocklist{}}
+	cfg := config.Config{YoutubeFleetEnabled: true, TurnstileSecret: "ts", TurnstileSiteKey: "site"}
+	access := TorrentAccess{Sessions: NewSessions(rdb, 1e9, 0, false), Quota: NewQuota(rdb, 5, 2, 0), Service: service, Human: NewHumanGate(cfg)}
+	r := gin.New()
+	RegisterTorrentRoutes(r.Group("/api"), cfg, access)
+	RegisterYoutubeRoutes(r.Group("/api"), cfg, access)
+	for path, body := range map[string]string{
+		"/api/torrents": `{"infoHash":"` + strings.Repeat("a", 40) + `"}`,
+		"/api/youtube":  `{"url":"https://youtu.be/36YnV9STBqc"}`,
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		require.Equal(t, http.StatusForbidden, w.Code, path)
+		require.Contains(t, w.Body.String(), "human_required", path)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/torrents/capacity", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+}

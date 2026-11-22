@@ -63,8 +63,12 @@ type Config struct {
 	SessionsPerIPPerHour   int
 	TorrentDispatchPerHour int
 	TorrentConcurrentJobs  int
-	TorrentBytesPerDayGB   int64
-	TorrentBlocklistFile   string
+	// Per client address (an IPv4, or an IPv6 /64), across its sessions:
+	// TORRENT_IP_DISPATCH_PER_HOUR and TORRENT_IP_CONCURRENT_JOBS.
+	TorrentIPDispatchPerHour int
+	TorrentIPConcurrentJobs  int
+	TorrentBytesPerDayGB     int64
+	TorrentBlocklistFile     string
 
 	WorkerEnrollmentSecret string
 	WorkerSigningKeyFile   string
@@ -174,19 +178,21 @@ func Load() (Config, error) {
 		RoomIdleSeconds:   60,
 		UploadIdleMinutes: 10,
 
-		SessionTTLDays:         7,
-		SessionsPerIPPerHour:   20,
-		TorrentDispatchPerHour: 10,
-		TorrentConcurrentJobs:  2,
-		TorrentBytesPerDayGB:   60,
-		RoomsPerIPPerHour:      30,
-		MoqMaxRelays:           200,
-		ClientMediaMaxObjects:  300_000,
-		DiscordAPIBase:         "https://discord.com/api/v10",
-		ExtensionBase:          "santamagia.com",
-		ExtensionScheme:        "https",
-		GitHubAPIBase:          "https://api.github.com",
-		GitHubRawBase:          "https://raw.githubusercontent.com",
+		SessionTTLDays:           7,
+		SessionsPerIPPerHour:     20,
+		TorrentDispatchPerHour:   10,
+		TorrentConcurrentJobs:    2,
+		TorrentIPDispatchPerHour: 30,
+		TorrentIPConcurrentJobs:  6,
+		TorrentBytesPerDayGB:     60,
+		RoomsPerIPPerHour:        30,
+		MoqMaxRelays:             200,
+		ClientMediaMaxObjects:    300_000,
+		DiscordAPIBase:           "https://discord.com/api/v10",
+		ExtensionBase:            "santamagia.com",
+		ExtensionScheme:          "https",
+		GitHubAPIBase:            "https://api.github.com",
+		GitHubRawBase:            "https://raw.githubusercontent.com",
 	}
 
 	var err error
@@ -259,6 +265,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.TorrentConcurrentJobs, err = envInt("TORRENT_CONCURRENT_JOBS", cfg.TorrentConcurrentJobs); err != nil {
+		return Config{}, err
+	}
+	if cfg.TorrentIPDispatchPerHour, err = envInt("TORRENT_IP_DISPATCH_PER_HOUR", cfg.TorrentIPDispatchPerHour); err != nil {
+		return Config{}, err
+	}
+	if cfg.TorrentIPConcurrentJobs, err = envInt("TORRENT_IP_CONCURRENT_JOBS", cfg.TorrentIPConcurrentJobs); err != nil {
 		return Config{}, err
 	}
 	if cfg.TorrentBytesPerDayGB, err = envInt64("TORRENT_BYTES_PER_DAY_GB", cfg.TorrentBytesPerDayGB); err != nil {

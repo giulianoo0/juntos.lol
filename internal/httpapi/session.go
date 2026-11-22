@@ -13,11 +13,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/giulianoo0/ss/internal/worker"
 )
 
 const (
 	sessionCookie     = "ss_sid"
 	sessionContextKey = "ss.session"
+	clientContextKey  = "ss.client"
 	sessionIDBytes    = 32
 	// clientIPHeader is set by Cloudflare from the connection it accepted.
 	clientIPHeader = "CF-Connecting-IP"
@@ -106,46 +109,64 @@ func (s *Sessions) Mint(ctx context.Context, ip string) (string, error) {
 // when it does not, and leaves the id in the context for the handlers.
 func (s *Sessions) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx := c.Request.Context()
-		if cookie, err := c.Cookie(sessionCookie); err == nil {
-			ok, err := s.Lookup(ctx, cookie)
-			if err != nil {
-				slog.ErrorContext(ctx, "session lookup", "error", err)
-				c.AbortWithStatus(http.StatusInternalServerError)
-				return
-			}
-			if ok {
-				c.Set(sessionContextKey, cookie)
-				c.Next()
-				return
-			}
+		if s.Ensure(c) {
+			c.Next()
 		}
-		id, err := s.Mint(ctx, s.clientIP(c.Request))
-		if errors.Is(err, ErrTooManySessions) {
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too_many_sessions"})
-			return
-		}
-		if err != nil {
-			slog.ErrorContext(ctx, "session mint", "error", err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-		http.SetCookie(c.Writer, &http.Cookie{
-			Name:     sessionCookie,
-			Value:    id,
-			Path:     "/",
-			MaxAge:   int(s.ttl / time.Second),
-			HttpOnly: true,
-			Secure:   secureRequest(c.Request),
-			SameSite: http.SameSiteLaxMode,
-		})
-		c.Set(sessionContextKey, id)
-		c.Next()
 	}
+}
+
+// Ensure is Middleware for a handler that needs a session only on some of
+// its paths; false means it already answered.
+func (s *Sessions) Ensure(c *gin.Context) bool {
+	ctx := c.Request.Context()
+	client := ""
+	if ip := s.clientIP(c.Request); ip != "" {
+		client = ipBucket(ip)
+	}
+	c.Set(clientContextKey, client)
+	if cookie, err := c.Cookie(sessionCookie); err == nil {
+		ok, err := s.Lookup(ctx, cookie)
+		if err != nil {
+			slog.ErrorContext(ctx, "session lookup", "error", err)
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return false
+		}
+		if ok {
+			c.Set(sessionContextKey, cookie)
+			return true
+		}
+	}
+	id, err := s.Mint(ctx, client)
+	if errors.Is(err, ErrTooManySessions) {
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too_many_sessions"})
+		return false
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "session mint", "error", err)
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return false
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    id,
+		Path:     "/",
+		MaxAge:   int(s.ttl / time.Second),
+		HttpOnly: true,
+		Secure:   secureRequest(c.Request),
+		SameSite: http.SameSiteLaxMode,
+	})
+	c.Set(sessionContextKey, id)
+	return true
 }
 
 func SessionID(c *gin.Context) string {
 	id, _ := c.Get(sessionContextKey)
 	s, _ := id.(string)
 	return s
+}
+
+// JobOwner is who a job started by this request counts against: its
+// session and its address bucket ("" when there is no trustworthy one).
+func JobOwner(c *gin.Context) worker.Owner {
+	return worker.Owner{Session: SessionID(c), Client: c.GetString(clientContextKey)}
 }

@@ -32,6 +32,7 @@ type liveHooks struct {
 func liveRoomWith(t *testing.T, authorizer testMemberAuthorizer) (*gin.Engine, *room.Store, *liveHooks) {
 	t.Helper()
 	cfg := testCfg(t)
+	cfg.YoutubeFleetEnabled = true
 	cfg.MoqRelayURL, cfg.MoqPublishToken, cfg.MoqSubscribeToken = "https://relay.test", "pub", "sub"
 	store := newTestStore(t)
 	e := sourceRoom(t, cfg, store)
@@ -42,7 +43,7 @@ func liveRoomWith(t *testing.T, authorizer testMemberAuthorizer) (*gin.Engine, *
 		CancelMedia:       func(id string) { hooks.canceledMedia = append(hooks.canceledMedia, id) },
 		CancelLive:        func(id string) { hooks.canceledLive = append(hooks.canceledLive, id) },
 		ResetPlayback:     func(id string) { hooks.reset = append(hooks.reset, id) },
-	}, nil)
+	}, TorrentAccess{})
 	return e, store, hooks
 }
 
@@ -90,6 +91,18 @@ func TestStartLiveOnTheFleetNeedsAWorkerService(t *testing.T) {
 	w := postLive(t, e, "/api/rooms/r1/live", `{"memberId":"m1","capability":"secret-capability","url":"https://youtu.be/36YnV9STBqc","producer":"fleet"}`)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	require.Contains(t, w.Body.String(), "youtube_no_workers")
+}
+
+// The flag that keeps YouTube off the fleet holds for a live too.
+func TestAFleetLiveFollowsTheYoutubeFleetFlag(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.MoqRelayURL, cfg.MoqPublishToken, cfg.MoqSubscribeToken = "https://relay.test", "pub", "sub"
+	store := newTestStore(t)
+	e := sourceRoom(t, cfg, store)
+	RegisterLiveRoutes(e.Group("/api"), store, cfg, moqrelay.FromConfig(cfg, store), testMemberAuthorizer{allowed: true}, SourceHooks{}, TorrentAccess{})
+	w := postLive(t, e, "/api/rooms/r1/live", `{"memberId":"m1","capability":"secret-capability","url":"https://youtu.be/36YnV9STBqc","producer":"fleet"}`)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "app_only")
 }
 
 func TestStartLiveNeedsTheHostOrAGrant(t *testing.T) {

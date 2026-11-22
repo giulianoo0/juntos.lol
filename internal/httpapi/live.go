@@ -52,10 +52,12 @@ type liveStateRequest struct {
 }
 
 // RegisterLiveRoutes mounts the live start and the companion app's state
-// report. service may be nil: then only the companion app can produce.
+// report. access.Service may be nil: then only the companion app can
+// produce. A fleet live is a job like a torrent's: it passes the human
+// check and the dispatch budgets of whoever asked.
 func RegisterLiveRoutes(rg *gin.RouterGroup, store *room.Store, cfg config.Config, relays *moqrelay.Rooms, authorizer stageAuthorizer,
-	hooks SourceHooks, service *worker.Service) {
-	rg.POST("/rooms/:id/live", startLive(store, cfg, relays, authorizer, hooks, service))
+	hooks SourceHooks, access TorrentAccess) {
+	rg.POST("/rooms/:id/live", startLive(store, cfg, relays, authorizer, hooks, access))
 	rg.POST("/rooms/:id/live/state", reportLive(store, authorizer, hooks.NotifyRoomUpdated))
 }
 
@@ -72,7 +74,8 @@ func loadLiveStageRoom(c *gin.Context, store *room.Store) (*room.Room, bool) {
 	return storedRoom, true
 }
 
-func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, authorizer stageAuthorizer, hooks SourceHooks, service *worker.Service) gin.HandlerFunc {
+func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, authorizer stageAuthorizer, hooks SourceHooks, access TorrentAccess) gin.HandlerFunc {
+	service := access.Service
 	return func(c *gin.Context) {
 		if !cfg.ScreenshareEnabled() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "live_disabled"})
@@ -92,7 +95,12 @@ func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, aut
 		if req.Title == "" || !validRoomText(req.Title, maxFileNameBytes) {
 			req.Title = "YouTube live"
 		}
-		if req.Producer == LiveProducerFleet && service == nil {
+		fleet := req.Producer == LiveProducerFleet
+		if fleet && !cfg.YoutubeFleetEnabled {
+			c.JSON(http.StatusForbidden, gin.H{"error": "app_only"})
+			return
+		}
+		if fleet && service == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "youtube_no_workers"})
 			return
 		}
@@ -101,6 +109,12 @@ func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, aut
 			return
 		}
 		ctx := c.Request.Context()
+		var owner worker.Owner
+		if fleet {
+			if owner, ok = admitFleetLive(c, access); !ok {
+				return
+			}
+		}
 		secret, err := store.ScreenSecret(ctx, storedRoom.ID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
@@ -120,12 +134,12 @@ func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, aut
 			MemberID:  req.MemberID,
 			Status:    "processing",
 		}
-		if req.Producer == LiveProducerFleet {
+		if fleet {
 			relay, ok := roomRelay(c, relays, storedRoom.ID)
 			if !ok {
 				return
 			}
-			job, err := service.StartLive(ctx, storedRoom.ID, CanonicalYoutubeURL(videoID), relay.PublishURL(), live.Broadcast)
+			job, err := service.StartLive(ctx, owner, storedRoom.ID, CanonicalYoutubeURL(videoID), relay.PublishURL(), live.Broadcast)
 			if err != nil {
 				code := liveStartCode(err)
 				live.Status, live.Error = "error", code
@@ -154,8 +168,40 @@ func startLive(store *room.Store, cfg config.Config, relays *moqrelay.Rooms, aut
 	}
 }
 
+// admitFleetLive puts a fleet live through what a torrent goes through: the
+// human check, a session, and the dispatch budgets; false means it answered.
+func admitFleetLive(c *gin.Context, access TorrentAccess) (worker.Owner, bool) {
+	if reason := access.Human.refusal(c.Request); reason != "" {
+		slog.InfoContext(c.Request.Context(), "human check", "result", "required", "reason", reason, "path", c.FullPath())
+		c.JSON(http.StatusForbidden, gin.H{"error": "human_required"})
+		return worker.Owner{}, false
+	}
+	if access.Sessions == nil {
+		return worker.Owner{}, true
+	}
+	if !access.Sessions.Ensure(c) {
+		return worker.Owner{}, false
+	}
+	owner := JobOwner(c)
+	if access.Quota != nil {
+		verdict, err := access.Quota.CheckDispatch(c.Request.Context(), owner)
+		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "quota check", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+			return worker.Owner{}, false
+		}
+		if verdict != QuotaOK {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "quota_exceeded", "reason": string(verdict)})
+			return worker.Owner{}, false
+		}
+	}
+	return owner, true
+}
+
 func liveStartCode(err error) string {
 	switch {
+	case errors.Is(err, worker.ErrQuotaJobs):
+		return "youtube_quota"
 	case errors.Is(err, worker.ErrWorkersBusy):
 		return "youtube_busy"
 	case errors.Is(err, worker.ErrNoLive), errors.Is(err, worker.ErrNoYoutube), errors.Is(err, worker.ErrDisabled):
@@ -268,8 +314,9 @@ func MoveFleetLive(ctx context.Context, store *room.Store, relays *moqrelay.Room
 	if err != nil {
 		return
 	}
+	owner := service.LiveOwner(ctx, roomID)
 	service.CancelRoomLive(roomID)
-	job, err := service.StartLive(ctx, roomID, CanonicalYoutubeURL(live.VideoID), relay.PublishURL(), live.Broadcast)
+	job, err := service.StartLive(ctx, owner, roomID, CanonicalYoutubeURL(live.VideoID), relay.PublishURL(), live.Broadcast)
 	if err != nil {
 		live.Status, live.Error = "error", liveStartCode(err)
 	} else {

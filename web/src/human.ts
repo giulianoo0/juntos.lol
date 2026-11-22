@@ -148,6 +148,20 @@ export function forgetHuman() {
   try { localStorage.removeItem(STORAGE_KEY) } catch {}
 }
 
+/** Sends a request the server gates on the check (opening a torrent, a
+    YouTube link or a fleet live): checks first, and once more when the
+    server says the check ran out. */
+export async function withHuman(send: () => Promise<Response>): Promise<Response> {
+  await ensureHuman()
+  const response = await send()
+  if (response.status !== 403) return response
+  const body = await response.clone().json().catch(() => ({})) as { error?: string }
+  if (body.error !== 'human_required') return response
+  forgetHuman()
+  await ensureHuman()
+  return await send()
+}
+
 /** Starts the check as soon as a page that leads into a room is on screen,
     so the click that opens or enters one rarely waits for it. A failure here
     is reported and left for that click to retry. */

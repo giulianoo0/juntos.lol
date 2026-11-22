@@ -6,6 +6,8 @@
  * this module hides which one, so the room flow is the torrent's.
  */
 
+import { withHuman } from './human'
+
 export type YoutubeCapacity = 'available' | 'busy' | 'no_workers' | 'disabled'
 
 export interface YoutubeSummary {
@@ -105,10 +107,11 @@ const POLL_MS = 1500
 const RESOLVE_TIMEOUT_MS = 150_000
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/youtube${path}`, {
+  const send = () => fetch(`/api/youtube${path}`, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   })
+  const response = path === '' && init?.method === 'POST' ? await withHuman(send) : await send()
   if (!response.ok) {
     const body = await response.json().catch(() => ({})) as { error?: string; reason?: string }
     throw classify(response.status, body.error ?? '', body.reason ?? '')
@@ -132,7 +135,7 @@ export function youtubeErrorKey(error: unknown): string {
     case 'invalid': return 'home.youtubeInvalid'
     case 'no_workers': return 'home.youtubeNoWorkers'
     case 'busy': return 'home.youtubeBusy'
-    case 'quota': return 'home.youtubeQuota'
+    case 'quota': case 'youtube_quota': return 'home.youtubeQuota'
     case 'youtube_blocked': return 'home.youtubeBlocked'
     case 'youtube_unavailable': return 'home.youtubeUnavailable'
     case 'youtube_no_workers': return 'home.youtubeNoWorkers'

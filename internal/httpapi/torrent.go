@@ -28,6 +28,8 @@ type TorrentAccess struct {
 	Service    *worker.Service
 	Remux      *worker.RemuxOrchestrator
 	Authorizer func(roomID, memberID, capability string) bool
+	// Human gates every route that puts a worker to work; nil asks nobody.
+	Human *HumanGate
 }
 
 // maxTorrentBodyBytes bounds the JSON a torrent or YouTube ask may carry.
@@ -68,7 +70,7 @@ func RegisterTorrentRoutes(rg *gin.RouterGroup, cfg config.Config, access Torren
 		group.Use(access.Sessions.Middleware())
 	}
 	group.GET("/workers", listWorkers(access.Service, cfg, access.Quota))
-	start := []gin.HandlerFunc{}
+	start := []gin.HandlerFunc{access.Human.Require()}
 	if access.Quota != nil {
 		start = append(start, access.Quota.Dispatch())
 	}
@@ -213,7 +215,7 @@ func startTorrent(service *worker.Service) gin.HandlerFunc {
 		if len(req.Preferred) > 8 {
 			req.Preferred = req.Preferred[:8]
 		}
-		job, err := service.Start(c.Request.Context(), SessionID(c), strings.ToLower(req.InfoHash), req.DN, trackers, req.Preferred)
+		job, err := service.Start(c.Request.Context(), JobOwner(c), strings.ToLower(req.InfoHash), req.DN, trackers, req.Preferred)
 		if err != nil {
 			status, code := torrentErrorStatus(err)
 			c.JSON(status, gin.H{"error": code})

@@ -36,10 +36,10 @@ func TestAWorkersReportIsTrimmedToWhatTheServerKeeps(t *testing.T) {
 
 type countingQuota struct{ bytes map[string]int64 }
 
-func (q *countingQuota) AcquireJob(context.Context, string, string, time.Duration) (bool, error) {
+func (q *countingQuota) AcquireJob(context.Context, Owner, string, time.Duration) (bool, error) {
 	return true, nil
 }
-func (q *countingQuota) ReleaseJob(context.Context, string, string) error { return nil }
+func (q *countingQuota) ReleaseJob(context.Context, Owner, string) error { return nil }
 func (q *countingQuota) AddBytes(_ context.Context, sid string, n int64) error {
 	q.bytes[sid] += n
 	return nil
