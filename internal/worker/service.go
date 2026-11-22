@@ -411,12 +411,43 @@ type Grant struct {
 	FileIndex int       `json:"fileIndex"`
 }
 
+// ErrJobRate says a job asked for selects or renewals faster than anyone
+// watching a file does.
+var ErrJobRate = errors.New("job_rate")
+
+const (
+	selectsPerMinute = 6
+	renewsPerMinute  = 30
+)
+
+// spendJobRate counts one call of kind against the job's minute.
+func (s *Service) spendJobRate(ctx context.Context, jobID, kind string, limit int64) error {
+	key := "job:" + jobID + ":" + kind + ":" + time.Now().UTC().Format("200601021504")
+	n, err := s.Registry.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
+		s.Registry.rdb.Expire(ctx, key, 2*time.Minute)
+	}
+	if n > limit {
+		return ErrJobRate
+	}
+	return nil
+}
+
 // Select makes the worker download one file and mints the first ticket.
-func (s *Service) Select(ctx context.Context, sessionID, jobID string, fileIndex int, roomID, audience string) (*Grant, error) {
+// The job keeps whatever room it already feeds: a room is only ever named
+// by the remux start, after its owner or controller was checked.
+func (s *Service) Select(ctx context.Context, sessionID, jobID string, fileIndex int, audience string) (*Grant, error) {
 	job, err := s.Get(ctx, sessionID, jobID)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.spendJobRate(ctx, job.ID, "select", selectsPerMinute); err != nil {
+		return nil, err
+	}
+	roomID := job.RoomID
 	if job.State != JobListed && job.State != JobServing && job.State != JobSelecting {
 		return nil, ErrNotListed
 	}
@@ -429,7 +460,7 @@ func (s *Service) Select(ctx context.Context, sessionID, jobID string, fileIndex
 	if file == nil {
 		return nil, &WorkerError{Code: "no_such_file", Detail: fmt.Sprintf("index %d", fileIndex)}
 	}
-	job.State, job.FileIndex, job.RoomID, job.Audience, job.LastSeenAt = JobSelecting, &fileIndex, roomID, audience, time.Now()
+	job.State, job.FileIndex, job.Audience, job.LastSeenAt = JobSelecting, &fileIndex, audience, time.Now()
 	_ = s.Registry.SaveJob(ctx, job, s.JobTTL)
 	result, err := s.Hub.Dispatch(ctx, Job{
 		Kind:      "select",
@@ -476,9 +507,8 @@ func (s *Service) grant(job *JobRecord, file *FileEntry) (*Grant, error) {
 }
 
 // Token renews the ticket of a serving job and tells the worker the lease is
-// still wanted. The first renewal also names the room the job feeds, which is
-// what lets a source swap or the room's end release it.
-func (s *Service) Token(ctx context.Context, sessionID, jobID, roomID string) (*Grant, error) {
+// still wanted.
+func (s *Service) Token(ctx context.Context, sessionID, jobID string) (*Grant, error) {
 	job, err := s.Get(ctx, sessionID, jobID)
 	if err != nil {
 		return nil, err
@@ -486,8 +516,8 @@ func (s *Service) Token(ctx context.Context, sessionID, jobID, roomID string) (*
 	if job.State != JobServing || job.FileIndex == nil {
 		return nil, ErrNotListed
 	}
-	if roomID != "" && job.RoomID != roomID {
-		job.RoomID = roomID
+	if err := s.spendJobRate(ctx, job.ID, "renew", renewsPerMinute); err != nil {
+		return nil, err
 	}
 	var file *FileEntry
 	for i := range job.Files {

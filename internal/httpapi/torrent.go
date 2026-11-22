@@ -244,8 +244,7 @@ func getTorrent(service *worker.Service) gin.HandlerFunc {
 }
 
 type selectRequest struct {
-	FileIndex int    `json:"fileIndex"`
-	RoomID    string `json:"roomId"`
+	FileIndex int `json:"fileIndex"`
 }
 
 // audience is the origin the ticket is scoped to: the configured public origin,
@@ -271,7 +270,7 @@ func selectTorrent(service *worker.Service, cfg config.Config) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
-		grant, err := service.Select(c.Request.Context(), SessionID(c), c.Param("jobId"), req.FileIndex, req.RoomID, audience(c, cfg))
+		grant, err := service.Select(c.Request.Context(), SessionID(c), c.Param("jobId"), req.FileIndex, audience(c, cfg))
 		if err != nil {
 			status, code := torrentErrorStatus(err)
 			c.JSON(status, gin.H{"error": code})
@@ -281,17 +280,11 @@ func selectTorrent(service *worker.Service, cfg config.Config) gin.HandlerFunc {
 	}
 }
 
-type tokenRequest struct {
-	RoomID string `json:"roomId"`
-}
-
+// tokenTorrent renews a serving job's ticket. A body is read no further: the
+// room a job feeds is named only by the authorized remux start.
 func tokenTorrent(service *worker.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var req tokenRequest
-		if c.Request.ContentLength > 0 {
-			_ = c.ShouldBindJSON(&req)
-		}
-		grant, err := service.Token(c.Request.Context(), SessionID(c), c.Param("jobId"), req.RoomID)
+		grant, err := service.Token(c.Request.Context(), SessionID(c), c.Param("jobId"))
 		if err != nil {
 			status, code := torrentErrorStatus(err)
 			c.JSON(status, gin.H{"error": code})
@@ -323,6 +316,8 @@ func torrentErrorStatus(err error) (int, string) {
 		return http.StatusServiceUnavailable, "workers_busy"
 	case errors.Is(err, worker.ErrQuotaJobs):
 		return http.StatusTooManyRequests, "concurrent_jobs"
+	case errors.Is(err, worker.ErrJobRate):
+		return http.StatusTooManyRequests, "rate_limited"
 	case errors.Is(err, worker.ErrJobNotFound), errors.Is(err, worker.ErrNotYours):
 		return http.StatusNotFound, "job_not_found"
 	case errors.Is(err, worker.ErrNotListed):

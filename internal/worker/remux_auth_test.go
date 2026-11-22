@@ -41,6 +41,12 @@ func TestTheMediaOwnerStartsTheRemux(t *testing.T) {
 		return err
 	}
 	require.ErrorIs(t, start("m3"), ErrRemuxDenied)
+	job, err := registry.LoadJob(ctx, "t_1")
+	require.NoError(t, err)
+	require.Empty(t, job.RoomID, "a refused start names no room for the job")
+	ids, err := registry.JobsForRoom(ctx, "r1")
+	require.NoError(t, err)
+	require.Empty(t, ids)
 	require.NotErrorIs(t, start("m2"), ErrRemuxDenied)
 	require.NotErrorIs(t, start("m1"), ErrRemuxDenied)
 }

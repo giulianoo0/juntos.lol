@@ -18,11 +18,21 @@ func newSwarmReports() *swarmReports {
 	return &swarmReports{last: map[string]worker.SwarmStats{}}
 }
 
+// maxSwarmRooms bounds the map should forget ever miss a room: past it, any
+// one entry gives way, which costs one repeated write.
+const maxSwarmRooms = 10_000
+
 // changed records stats and reports whether they differ from the last ones.
 func (s *swarmReports) changed(roomID string, stats worker.SwarmStats) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	previous, ok := s.last[roomID]
+	if !ok && len(s.last) >= maxSwarmRooms {
+		for other := range s.last {
+			delete(s.last, other)
+			break
+		}
+	}
 	s.last[roomID] = stats
 	return !ok || previous != stats
 }
