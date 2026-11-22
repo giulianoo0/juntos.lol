@@ -90,12 +90,14 @@ func TestSessionMintingIsCappedPerClientAddress(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/t", nil)
+		req.RemoteAddr = "172.64.80.1:443"
 		req.Header.Set(clientIPHeader, "203.0.113.7")
 		r.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
 	}
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.RemoteAddr = "172.64.80.1:443"
 	req.Header.Set(clientIPHeader, "203.0.113.7")
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusTooManyRequests, w.Code)
@@ -103,6 +105,7 @@ func TestSessionMintingIsCappedPerClientAddress(t *testing.T) {
 
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.RemoteAddr = "172.64.80.1:443"
 	req.Header.Set(clientIPHeader, "203.0.113.8")
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
@@ -135,7 +138,7 @@ func TestClientAddress(t *testing.T) {
 		{"the edge's word when Cloudflare brought the request", true, "172.64.80.1", "203.0.113.7", "203.0.113.7"},
 		{"the edge's word from a Cloudflare IPv6 hop", true, "2606:4700::1", "203.0.113.7", "203.0.113.7"},
 		{"the peer when the request went around Cloudflare", true, "198.51.100.20", "203.0.113.7", "198.51.100.20"},
-		{"the edge's word without a proxy in front", true, "", "203.0.113.7", "203.0.113.7"},
+		{"the socket when nothing in front vouches for the edge's word", true, "", "203.0.113.7", "192.0.2.1"},
 		{"the socket when no edge is trusted", false, "198.51.100.20", "203.0.113.7", "192.0.2.1"},
 	}
 	for _, tt := range tests {
