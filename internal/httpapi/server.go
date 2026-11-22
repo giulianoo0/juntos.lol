@@ -83,7 +83,7 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 	if err := r.SetTrustedProxies(nil); err != nil {
 		panic("configure trusted proxies: " + err.Error())
 	}
-	r.Use(privacyHeaders())
+	r.Use(privacyHeaders(cfg))
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
@@ -96,6 +96,7 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 	r.POST("/api/human", human.Verify)
 	r.POST("/api/human/failure", human.Failure)
 	r.POST("/api/visit", countVisit(options.usage, cfg.BehindCloudflare))
+	r.POST(cspReportPath, cspReport(cfg.BehindCloudflare))
 	data := dataSources{usage: options.usage, accounts: options.accounts, rooms: store}
 	if hub != nil {
 		data.live = hub.Live
@@ -184,21 +185,6 @@ func NewServer(cfg config.Config, store *room.Store, hub *syncapi.Hub, opts ...S
 	return r
 }
 
-func privacyHeaders() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Header("Referrer-Policy", "no-referrer")
-		c.Header("X-Content-Type-Options", "nosniff")
-		// The Samsung app's local shell shows /tv in an iframe.
-		if c.Request.URL.Path != "/tv" {
-			c.Header("X-Frame-Options", "DENY")
-		}
-		if strings.HasPrefix(c.Request.URL.Path, "/api/") || strings.HasPrefix(c.Request.URL.Path, "/ws/") {
-			c.Header("Cache-Control", "no-store")
-		}
-		c.Next()
-	}
-}
-
 func registerFrontend(r *gin.Engine, webDir string) {
 	if webDir == "" {
 		return
@@ -233,7 +219,7 @@ func registerFrontend(r *gin.Engine, webDir string) {
 // shellFor is the page that opens a path: /tv has its own build for the old
 // browsers of TVs, when the build carries it.
 func shellFor(webDir, path string) string {
-	if path == "/tv" || path == "/tv/" {
+	if isTVPage(path) {
 		tv := filepath.Join("tv-app", "tv.html")
 		if _, err := os.Stat(filepath.Join(webDir, tv)); err == nil {
 			return tv
