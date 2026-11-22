@@ -64,6 +64,7 @@ export async function runRemuxJob(job: RemuxJob, { onProgress, onHandle, onTrace
     await runClientRemux({
       roomID: job.roomID,
       mediaGeneration: job.mediaGeneration,
+      proof: job.proof,
       file: input,
       plan,
       onProgress,

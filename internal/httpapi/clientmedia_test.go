@@ -25,7 +25,7 @@ func clientMediaEngine(t *testing.T, store *room.Store, bucket *objectstore.Fake
 	cfg := testCfg(t)
 	cfg.MediaPublicURL = "https://media.example.test"
 	e := gin.New()
-	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, bucket, hooks)
+	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, bucket, nil, hooks)
 	return e
 }
 
@@ -33,9 +33,14 @@ func addUploadingRoom(t *testing.T, store *room.Store, id string) {
 	t.Helper()
 	now := time.Now()
 	require.NoError(t, store.Create(t.Context(), &room.Room{
-		ID: id, FileName: "movie.mkv", Status: "uploading", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		ID: id, FileName: "movie.mkv", Status: "uploading", OwnerToken: ownerTokenOf(id), CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}))
 }
+
+func ownerTokenOf(roomID string) string { return "owner-" + roomID }
+
+// ownerClaimBody is the creator's proof a producer sends with a claim.
+func ownerClaimBody(roomID string) string { return `{"ownerToken":"` + ownerTokenOf(roomID) + `"}` }
 
 func postJSON(t *testing.T, e *gin.Engine, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -48,7 +53,7 @@ func postJSON(t *testing.T, e *gin.Engine, path, body string) *httptest.Response
 
 func claimRoom(t *testing.T, e *gin.Engine, roomID string) string {
 	t.Helper()
-	w := postJSON(t, e, "/api/rooms/"+roomID+"/client-media/claim", `{}`)
+	w := postJSON(t, e, "/api/rooms/"+roomID+"/client-media/claim", ownerClaimBody(roomID))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var resp clientClaimResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
@@ -64,7 +69,7 @@ func TestClientMediaClaimIsExclusive(t *testing.T) {
 	claim := claimRoom(t, e, "r1")
 	require.True(t, strings.HasPrefix(claim, "client:"))
 
-	w := postJSON(t, e, "/api/rooms/r1/client-media/claim", `{}`)
+	w := postJSON(t, e, "/api/rooms/r1/client-media/claim", ownerClaimBody("r1"))
 	require.Equal(t, http.StatusConflict, w.Code)
 
 	rel := httptest.NewRequest(http.MethodDelete, "/api/rooms/r1/client-media?claim="+claim, nil)
@@ -72,6 +77,21 @@ func TestClientMediaClaimIsExclusive(t *testing.T) {
 	e.ServeHTTP(relW, rel)
 	require.Equal(t, http.StatusNoContent, relW.Code)
 	claimRoom(t, e, "r1")
+}
+
+func TestClientMediaClaimNeedsTheProducer(t *testing.T) {
+	store := newTestStore(t)
+	addUploadingRoom(t, store, "r1")
+	require.NoError(t, store.SetSourceHolder(t.Context(), "r1", "m-source", "upload"))
+	e := gin.New()
+	RegisterClientMediaRoutes(e.Group("/api"), store, testCfg(t), objectstore.NewFake(), testMemberAuthorizer{allowed: true}, ClientMediaHooks{})
+	claim := func(body string) int { return postJSON(t, e, "/api/rooms/r1/client-media/claim", body).Code }
+
+	require.Equal(t, http.StatusForbidden, claim(`{}`), "só o id da sala não basta")
+	require.Equal(t, http.StatusForbidden, claim(`{"ownerToken":"outro"}`))
+	require.Equal(t, http.StatusForbidden, claim(`{"memberId":"m-source","capability":"errada"}`))
+	require.Equal(t, http.StatusForbidden, claim(`{"memberId":"m-convidado","capability":"secret-capability"}`), "quem não abriu a mídia")
+	require.Equal(t, http.StatusOK, claim(`{"memberId":"m-source","capability":"secret-capability"}`))
 }
 
 func TestClientMediaPresignSignsOnlyTheGrammar(t *testing.T) {
@@ -472,7 +492,7 @@ func TestClientMediaLateMetadataEndpoint(t *testing.T) {
 	addUploadingRoom(t, store, "r1")
 	e := clientMediaEngine(t, store, objectstore.NewFake(), ClientMediaHooks{})
 
-	w := postJSON(t, e, "/api/rooms/r1/client-media/claim", `{}`)
+	w := postJSON(t, e, "/api/rooms/r1/client-media/claim", ownerClaimBody("r1"))
 	require.Equal(t, http.StatusOK, w.Code)
 	var claimResp clientClaimResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &claimResp))
@@ -553,7 +573,7 @@ func TestClientMediaPublishChecksARoundOfConfirmationsTogether(t *testing.T) {
 	bucket := &gatheringBucket{Fake: objectstore.NewFake(), want: 16, gathered: make(chan struct{})}
 	cfg := testCfg(t)
 	e := gin.New()
-	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, bucket, ClientMediaHooks{})
+	RegisterClientMediaRoutes(e.Group("/api"), store, cfg, bucket, nil, ClientMediaHooks{})
 	claim := claimRoom(t, e, "r1")
 
 	names := make([]string, 16)

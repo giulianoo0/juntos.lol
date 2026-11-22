@@ -116,7 +116,7 @@ describe('double seek', () => {
       audioTracks: [],
       durationSeconds: 2482,
     }
-    void runClientRemux({
+    void runClientRemux({ proof: {},
       roomID: 'r1', mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {}, prefetchAt: () => {} } as never,
       plan: plan as never,

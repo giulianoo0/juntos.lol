@@ -101,6 +101,7 @@ import {
   ownerTokenFor,
   sourceOriginFor,
 } from '../upload'
+import { rememberSeat } from '../pipeline/producerProof'
 import { expectedPositionMs } from '../player/position'
 import { isReaction, splitReactions } from '../room/reactions'
 import type { TorrentStats } from '../torrent'
@@ -424,6 +425,10 @@ function ConnectedRoom({ roomId, initialRoom, roomName, nickname, initialMedia, 
   const remoteSteerAtRef = useRef(0)
   const sync = useSync(room.id, nickname, videoRef, mediaOffsetMsRef, coldWaitRef, remoteSteerAtRef, coldForRef)
   const { leave } = sync
+  useEffect(() => {
+    rememberSeat(room.id, sync.memberId && sync.capability ? { memberId: sync.memberId, capability: sync.capability } : null)
+    return () => rememberSeat(room.id, null)
+  }, [room.id, sync.memberId, sync.capability])
   const leaveIdle = useCallback(() => {
     videoRef.current?.pause()
     leave()
