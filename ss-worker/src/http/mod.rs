@@ -1,4 +1,5 @@
 pub mod acme;
+pub mod conns;
 mod cors;
 mod file;
 mod hint;
@@ -284,6 +285,11 @@ async fn in_flight(
     response
 }
 
+/// A viewer holds one h2 connection, a household a few; past these an
+/// address is holding sockets open, not watching.
+const MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+const MAX_CONNECTIONS: usize = 4096;
+
 /// Serves the data plane: TLS with h2 unless the topology proxies it.
 pub async fn serve(
     state: Arc<AppState>,
@@ -295,15 +301,20 @@ pub async fn serve(
     match (&cfg.tls, slot) {
         (TlsMode::Off, _) => {
             tracing::info!(addr = %cfg.http_addr, "data plane on plain http");
-            axum_server::bind(cfg.http_addr)
-                .handle(handle)
-                .serve(app.into_make_service())
-                .await?;
+            // Behind a proxy every connection comes from it: only the total holds.
+            let mut server = axum_server::bind(cfg.http_addr)
+                .acceptor(conns::Limit::new(None, MAX_CONNECTIONS))
+                .handle(handle);
+            conns::harden(server.http_builder());
+            server.serve(app.into_make_service()).await?;
         }
         (_, Some(slot)) => {
             let rustls =
                 axum_server::tls_rustls::RustlsConfig::from_config(tls::server_config(slot));
-            let mut server = axum_server::bind_rustls(cfg.https_addr, rustls).handle(handle);
+            let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(rustls)
+                .acceptor(conns::Limit::new(Some(MAX_CONNECTIONS_PER_SOURCE), MAX_CONNECTIONS));
+            let mut server = axum_server::bind(cfg.https_addr).acceptor(acceptor).handle(handle);
+            conns::harden(server.http_builder());
             server
                 .http_builder()
                 .http2()

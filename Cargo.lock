@@ -4420,6 +4420,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "futures",
+ "hyper-util",
  "instant-acme",
  "libc",
  "librqbit",
