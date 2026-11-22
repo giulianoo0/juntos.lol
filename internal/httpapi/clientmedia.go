@@ -53,11 +53,11 @@ type ClientMediaHooks struct {
 }
 
 func RegisterClientMediaRoutes(rg *gin.RouterGroup, store *room.Store, cfg config.Config,
-	bucket ClientMediaBucket, hooks ClientMediaHooks) {
+	bucket ClientMediaBucket, authorizer memberAuthorizer, hooks ClientMediaHooks) {
 	if bucket == nil {
 		return
 	}
-	rg.POST("/rooms/:id/client-media/claim", claimClientMedia(store, cfg))
+	rg.POST("/rooms/:id/client-media/claim", claimClientMedia(store, cfg, authorizer))
 	rg.POST("/rooms/:id/client-media/presign", presignClientMedia(store, cfg, bucket))
 	rg.POST("/rooms/:id/client-media/publish", publishClientMedia(store, cfg, bucket, hooks))
 	rg.POST("/rooms/:id/client-media/metadata", metadataClientMedia(store, hooks))
@@ -123,15 +123,48 @@ type clientClaimResponse struct {
 	MetadataToken   string `json:"metadataToken"`
 }
 
-func claimClientMedia(store *room.Store, cfg config.Config) gin.HandlerFunc {
+// producerProof is who asks to produce a room's media: the creator's owner
+// token, or a seated member with their capability.
+type producerProof struct {
+	OwnerToken string `json:"ownerToken"`
+	MemberID   string `json:"memberId"`
+	Capability string `json:"capability"`
+}
+
+// authorizeMediaProducer answers the refusal itself and reports whether the
+// proof belongs to the room's creator, its controller or the member who
+// opened the current media.
+func authorizeMediaProducer(c *gin.Context, authorizer memberAuthorizer, storedRoom *room.Room, proof producerProof) bool {
+	if proof.OwnerToken != "" && storedRoom.OwnerToken != "" &&
+		subtle.ConstantTimeCompare([]byte(proof.OwnerToken), []byte(storedRoom.OwnerToken)) == 1 {
+		return true
+	}
+	if proof.MemberID == "" || authorizer == nil || !authorizer.AuthorizeMember(storedRoom.ID, proof.MemberID, proof.Capability) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "member_not_found"})
+		return false
+	}
+	if proof.MemberID != storedRoom.SourceMemberID && proof.MemberID != storedRoom.ControllerID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "not_producer"})
+		return false
+	}
+	return true
+}
+
+func claimClientMedia(store *room.Store, cfg config.Config, authorizer memberAuthorizer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roomID := c.Param("id")
 		if !validMediaRoomID(roomID) {
 			c.Status(http.StatusNotFound)
 			return
 		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+		var proof producerProof
+		if err := c.ShouldBindJSON(&proof); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
 		storedRoom, ok := loadLiveRoom(c, store, roomID)
-		if !ok {
+		if !ok || !authorizeMediaProducer(c, authorizer, storedRoom, proof) {
 			return
 		}
 		claim, err := mintSecret("client:")

@@ -5,6 +5,7 @@
  */
 import type { MediaInput } from './mediaInput'
 import type { HlsPlan } from './hlsInput'
+import type { ProducerProof } from './producerProof'
 
 export type RemuxSource =
   | { kind: 'file'; file: File }
@@ -28,6 +29,7 @@ export interface RemuxJob {
   mediaGeneration: number
   source: RemuxSource
   sideFiles: RemuxSideFile[]
+  proof: ProducerProof
 }
 
 /** Whether the source is plain data, or holds functions only this page has. */

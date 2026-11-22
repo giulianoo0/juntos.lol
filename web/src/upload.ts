@@ -14,6 +14,7 @@ import type { LocalCopy } from './types'
 import type { ClientRemuxHandle } from './pipeline/clientMedia'
 // From the leaf module, never from remuxJob: a value import of remuxJob here
 // pulls mediabunny into the first-paint chunk and defeats the dynamic import.
+import { producerProofFor } from './pipeline/producerProof'
 import { jobIsCloneable, sourceSize, type RemuxJob, type RemuxSideFile, type RemuxSource } from './pipeline/remuxTypes'
 import { FILE_UNREADABLE, REMUX_UNAVAILABLE, SOURCE_UNREACHABLE, UNSUPPORTED_MEDIA, isUnreadableFile, readFailureCode } from './uploadErrors'
 import { backendFor, type YoutubeSession } from './youtube'
@@ -634,7 +635,7 @@ export function startRoomUpload(
   sideFiles: RemuxSideFile[],
   { onProgress, cleanup = () => {}, renewHls }: RoomUploadOptions = {},
 ): void {
-  const job: RemuxJob = { roomID, mediaGeneration, source, sideFiles }
+  const job: RemuxJob = { roomID, mediaGeneration, source, sideFiles, proof: producerProofFor(roomID) }
   releaseExternal(roomID)
   remoteProductions.delete(roomID)
   origins.set(roomID, source.kind === 'file' ? 'file' : 'url')

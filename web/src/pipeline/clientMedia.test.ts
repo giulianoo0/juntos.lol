@@ -158,7 +158,7 @@ describe('client remux regions', () => {
       audioTracks: [],
       durationSeconds: 1440,
     }
-    const run = runClientRemux({
+    const run = runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -247,7 +247,7 @@ describe('client remux regions', () => {
       audioTracks: [],
       durationSeconds: 1440,
     }
-    void runClientRemux({
+    void runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -276,7 +276,7 @@ describe('client remux regions', () => {
       audioTracks: [],
       durationSeconds: 634,
     }
-    const run = runClientRemux({
+    const run = runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -318,7 +318,7 @@ describe('client remux regions', () => {
       audioTracks: [],
       durationSeconds: 1440,
     }
-    void runClientRemux({
+    void runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -368,7 +368,7 @@ describe('publish on demand', () => {
       audioTracks: [],
       durationSeconds: 1440,
     }
-    void runClientRemux({
+    void runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -404,7 +404,7 @@ describe('region warm signal', () => {
       audioTracks: [],
       durationSeconds: 1440,
     }
-    void runClientRemux({
+    void runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -440,7 +440,7 @@ describe('admission and drain', () => {
 
   it('never holds more PUTs in flight than the global ceiling', async () => {
     const calls = mockServer({ holdUploads: true })
-    const run = runClientRemux({
+    const run = runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -469,7 +469,7 @@ describe('admission and drain', () => {
 
   it('does not send complete while uploads are still pending', async () => {
     const calls = mockServer({ holdUploads: true })
-    const run = runClientRemux({
+    const run = runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,
@@ -503,7 +503,7 @@ describe('admission and drain', () => {
     let releaseChapters: (chapters: { startMs: number; endMs: number; title: string }[]) => void = () => {}
     chaptersMock.read = () => new Promise((resolve) => { releaseChapters = resolve })
     const calls = mockServer()
-    const run = runClientRemux({
+    const run = runClientRemux({ proof: {},
       roomID: 'r1',
       mediaGeneration: 0,
       file: { size: 1000, abortReads: () => {} } as never,

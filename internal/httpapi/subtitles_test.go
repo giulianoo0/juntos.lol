@@ -469,7 +469,7 @@ func TestStoreFleetSubtitlesNeedsTheProducerClaim(t *testing.T) {
 	stored := make(chan string, 1)
 	e := gin.New()
 	api := e.Group("/api")
-	RegisterClientMediaRoutes(api, store, cfg, objectstore.NewFake(), ClientMediaHooks{})
+	RegisterClientMediaRoutes(api, store, cfg, objectstore.NewFake(), nil, ClientMediaHooks{})
 	RegisterSubtitlesRoute(api, store, cfg, testMemberAuthorizer{allowed: true}, nil, func(id string) { stored <- id })
 	claim := claimRoom(t, e, "r1")
 
@@ -501,7 +501,7 @@ func TestStoreFleetSubtitlesOutliveTheCompletedMedia(t *testing.T) {
 	addUploadingRoom(t, store, "r1")
 	e := gin.New()
 	api := e.Group("/api")
-	RegisterClientMediaRoutes(api, store, cfg, objectstore.NewFake(), ClientMediaHooks{})
+	RegisterClientMediaRoutes(api, store, cfg, objectstore.NewFake(), nil, ClientMediaHooks{})
 	RegisterSubtitlesRoute(api, store, cfg, testMemberAuthorizer{allowed: true}, nil, func(string) {})
 	claim := claimRoom(t, e, "r1")
 

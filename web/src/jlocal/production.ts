@@ -7,6 +7,7 @@
  */
 import { JLOCAL_ORIGIN } from './status'
 import { registerRemuxHandle, unregisterRemuxHandle } from '../upload'
+import { producerProofFor } from '../pipeline/producerProof'
 
 const PROBE_TIMEOUT_MS = 2500
 const FOLLOW_AHEAD_MS = 45_000
@@ -194,7 +195,7 @@ export async function startJlocalProduction(
     const response = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/client-media/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify(producerProofFor(roomId)),
     })
     if (!response.ok) return `client media claim refused: ${response.status}`
     const body = await response.json() as { claim: string; mediaGeneration: number }
