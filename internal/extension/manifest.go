@@ -9,6 +9,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -52,8 +53,12 @@ var (
 	reservedIDs = map[string]bool{"host": true}
 	// juntos itself and the extensions' own place are never an extension's host.
 	reservedDomains = []string{"juntos.lol", "santamagia.com"}
-	manifestKeys    = []string{"id", "name", "version", "protocol", "entry", "icon", "hosts", "captcha"}
-	hostKeys        = []string{"connect", "images", "media"}
+	// A wildcard on a suffix other people register under ("*.r2.dev",
+	// "*.co.uk") would let the extension reach every tenant's hosts.
+	sharedSuffixes = []string{"r2.dev", "workers.dev", "pages.dev", "r2.cloudflarestorage.com", "trycloudflare.com", "amazonaws.com", "s3.amazonaws.com", "cloudfront.net", "github.io", "githubusercontent.com", "googleapis.com", "storage.googleapis.com", "googleusercontent.com", "appspot.com", "web.app", "firebaseapp.com", "vercel.app", "netlify.app", "herokuapp.com", "fly.dev", "onrender.com", "deno.dev", "glitch.me", "surge.sh", "ngrok.io", "ngrok-free.app", "azurewebsites.net", "blob.core.windows.net", "b-cdn.net", "backblazeb2.com", "digitaloceanspaces.com"}
+	secondLevels   = []string{"com", "net", "org", "co", "gov", "edu", "ac", "gob", "or", "ne"}
+	manifestKeys   = []string{"id", "name", "version", "protocol", "entry", "icon", "hosts", "captcha"}
+	hostKeys       = []string{"connect", "images", "media"}
 )
 
 // ValidID reports whether id may name an extension.
@@ -171,8 +176,12 @@ func relativePath(p string) bool {
 // validHost is a public DNS name, without scheme, port or path; "*.domain"
 // only where wildcard is allowed, and never on a bare top-level domain.
 func validHost(host string, wildcard bool) bool {
-	if wildcard && strings.HasPrefix(host, "*.") {
+	wild := wildcard && strings.HasPrefix(host, "*.")
+	if wild {
 		host = strings.TrimPrefix(host, "*.")
+		if sharedSuffix(host) {
+			return false
+		}
 	}
 	if len(host) > 253 || net.ParseIP(strings.Trim(host, "[]")) != nil {
 		return false
@@ -195,4 +204,12 @@ func validHost(host string, wildcard bool) bool {
 		}
 	}
 	return true
+}
+
+func sharedSuffix(host string) bool {
+	if slices.Contains(sharedSuffixes, host) {
+		return true
+	}
+	labels := strings.Split(host, ".")
+	return len(labels) == 2 && slices.Contains(secondLevels, labels[0])
 }

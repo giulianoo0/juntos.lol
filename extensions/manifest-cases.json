@@ -258,6 +258,27 @@
      ]
     }
    }
+  },
+  {
+   "case": "curinga abaixo de um sufixo compartilhado",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.pub-abc123.r2.dev"
+     ]
+    }
+   },
+   "expect": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.pub-abc123.r2.dev"
+     ]
+    }
+   }
   }
  ],
  "refuse": [
@@ -877,6 +898,78 @@
      ],
      "media": [
       "*."
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.r2.dev)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.r2.dev"
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.workers.dev)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.workers.dev"
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.co.uk)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.co.uk"
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.com.br)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.com.br"
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.s3.amazonaws.com)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.s3.amazonaws.com"
+     ]
+    }
+   }
+  },
+  {
+   "case": "curinga sobre sufixo compartilhado (*.github.io)",
+   "set": {
+    "hosts": {
+     "connect": [],
+     "images": [],
+     "media": [
+      "*.github.io"
      ]
     }
    }

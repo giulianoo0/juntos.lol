@@ -20,6 +20,14 @@ const HOST_KEYS = ['connect', 'images', 'media']
 // juntos itself and the extensions' own place are never an extension's host.
 const RESERVED = ['juntos.lol', 'santamagia.com']
 export const ANY_HOST = '*'
+// A wildcard on a suffix other people register under ("*.r2.dev", "*.co.uk")
+// would let the extension reach every tenant's hosts.
+const SHARED_SUFFIXES = ['r2.dev', 'workers.dev', 'pages.dev', 'r2.cloudflarestorage.com', 'trycloudflare.com', 'amazonaws.com', 's3.amazonaws.com', 'cloudfront.net', 'github.io', 'githubusercontent.com', 'googleapis.com', 'storage.googleapis.com', 'googleusercontent.com', 'appspot.com', 'web.app', 'firebaseapp.com', 'vercel.app', 'netlify.app', 'herokuapp.com', 'fly.dev', 'onrender.com', 'deno.dev', 'glitch.me', 'surge.sh', 'ngrok.io', 'ngrok-free.app', 'azurewebsites.net', 'blob.core.windows.net', 'b-cdn.net', 'backblazeb2.com', 'digitaloceanspaces.com']
+const SECOND_LEVELS = ['com', 'net', 'org', 'co', 'gov', 'edu', 'ac', 'gob', 'or', 'ne']
+const sharedSuffix = (host: string) => {
+  const labels = host.split('.')
+  return SHARED_SUFFIXES.includes(host) || (labels.length === 2 && SECOND_LEVELS.includes(labels[0]))
+}
 
 type Plain = Record<string, unknown>
 const isPlain = (v: unknown): v is Plain => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -31,8 +39,10 @@ function sameKeys(object: Plain, known: string[]): boolean {
 }
 
 function validHost(entry: string, wildcard: boolean): boolean {
-  const host = wildcard && entry.startsWith('*.') ? entry.slice(2) : entry
+  const wild = wildcard && entry.startsWith('*.')
+  const host = wild ? entry.slice(2) : entry
   if (host.length > 253 || !HOST.test(host) || host.endsWith('.localhost')) return false
+  if (wild && sharedSuffix(host)) return false
   return !RESERVED.some((domain) => host === domain || host.endsWith(`.${domain}`))
 }
 
