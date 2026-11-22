@@ -51,9 +51,9 @@ pub async fn get(
     Query(query): Query<RangeQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     let aud = ticket.audience.clone();
     let size = match state.engine.file_size(&ticket.infohash, ticket.file_index) {
@@ -74,11 +74,14 @@ pub async fn get(
     let gen = query.gen.unwrap_or(u64::MAX);
     state.metrics.range_requests.fetch_add(1, Ordering::Relaxed);
 
+    let Some(reading) = state.readers.try_take(&ticket) else {
+        return fail(StatusCode::TOO_MANY_REQUESTS, &aud, "too many reads");
+    };
     let reader = match state.engine.open(&ticket.infohash, &ticket.room_id, ticket.file_index, start, prio).await {
         Ok(r) => r,
         Err(e) => {
             tracing::info!(infohash = %ticket.infohash, error = %format!("{e:#}"), "range open refused");
-            return fail(StatusCode::SERVICE_UNAVAILABLE, &aud, &format!("open: {e:#}"));
+            return fail(StatusCode::SERVICE_UNAVAILABLE, &aud, "unavailable");
         }
     };
     let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(4);
@@ -87,8 +90,8 @@ pub async fn get(
     let first_byte = state.engine.cfg.first_byte_deadline + Duration::from_secs(1);
     let metrics = state.metrics.clone();
     let throttle = state.throttle.clone();
-    let tag = RangeTag { infohash: ticket.infohash.clone(), room: ticket.room_id.clone(), prio, gen, start, len };
-    tokio::spawn(pump(reader, tag, chunk, first_byte, stall, tx, metrics, throttle));
+    let tag = RangeTag { infohash: ticket.infohash.clone(), room: ticket.room_id.clone(), jti: ticket.jti.clone(), prio, gen, start, len };
+    tokio::spawn(pump(reader, reading, tag, chunk, first_byte, stall, tx, metrics, throttle));
 
     let first = match tokio::time::timeout(state.engine.cfg.first_byte_deadline, rx.recv()).await {
         Ok(Some(chunk)) => chunk,
@@ -118,6 +121,7 @@ pub async fn get(
 struct RangeTag {
     infohash: String,
     room: String,
+    jti: String,
     prio: Prio,
     gen: u64,
     start: u64,
@@ -127,6 +131,7 @@ struct RangeTag {
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     mut reader: Reader,
+    _reading: super::ReaderGuard,
     tag: RangeTag,
     chunk: usize,
     first_byte: Duration,
@@ -177,9 +182,11 @@ async fn pump(
         }
         left -= n as u64;
         metrics.bytes_served.fetch_add(n as u64, Ordering::Relaxed);
-        throttle.acquire(n).await;
-        if tx.send(bytes::Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-            break "receiver gone";
+        throttle.acquire(&tag.jti, n).await;
+        match tokio::time::timeout(stall, tx.send(bytes::Bytes::copy_from_slice(&buf[..n]))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break "receiver gone",
+            Err(_) => break "receiver stalled",
         }
     };
     tracing::info!(
@@ -201,9 +208,9 @@ pub async fn head(
     State(state): State<Arc<AppState>>,
     Path(ticket): Path<String>,
 ) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     let size = match state.engine.file_size(&ticket.infohash, ticket.file_index) {
         Ok(s) => s,

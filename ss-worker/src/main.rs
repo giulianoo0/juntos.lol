@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         probe_spent: Mutex::new(Default::default()),
         metrics: Arc::new(http::Metrics::default()),
         remux: parking_lot::RwLock::new(None),
+        readers: Default::default(),
     });
     if cfg.remux_slots > 0 {
         let supervisor = ss_remux::Remux::new(cfg.remux_config()).await;

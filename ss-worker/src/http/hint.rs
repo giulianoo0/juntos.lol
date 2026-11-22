@@ -21,9 +21,9 @@ pub struct Hint {
 /// reader's offset, not the playhead: the remux runs ahead of playback. The
 /// body is text so the browser sends it without a preflight.
 pub async fn post(State(state): State<Arc<AppState>>, Path(ticket): Path<String>, body: String) -> Response {
-    let ticket = match state.verify(&ticket) {
+    let ticket = match state.ticket(&ticket) {
         Ok(t) => t,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, "*", &e.to_string()),
+        Err(r) => return r,
     };
     let hint: Hint = match serde_json::from_str(&body) {
         Ok(h) => h,
@@ -31,6 +31,6 @@ pub async fn post(State(state): State<Arc<AppState>>, Path(ticket): Path<String>
     };
     match state.engine.hint(&ticket.infohash, &ticket.room_id, ticket.file_index, hint.read_offset, hint.gen, hint.seek).await {
         Ok(()) => ok_json(&ticket.audience, serde_json::json!({ "ok": true })),
-        Err(e) => fail(StatusCode::NOT_FOUND, &ticket.audience, &format!("{e:#}")),
+        Err(e) => super::unavailable(StatusCode::NOT_FOUND, &ticket.audience, "hint", &e),
     }
 }
