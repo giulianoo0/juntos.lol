@@ -75,7 +75,9 @@ type Worker struct {
 	PubKey     string
 	LastSeen   time.Time
 	Heartbeat  Heartbeat
-	link       *link
+	// Domain: tickets for this worker are signed under TicketDomain.
+	Domain bool
+	link   *link
 }
 
 // EffectiveBase is where browsers reach this worker: its own address, or
@@ -139,11 +141,33 @@ func (r *Registry) Attach(ctx context.Context, id, pubkey, publicBase string, l 
 	w.PublicBase = publicBase
 	w.LastSeen = time.Now()
 	w.link = l
+	w.Domain = l != nil && l.domain
 	r.mu.Unlock()
 	if err := r.enrollments.SetPublicBase(ctx, id, publicBase); err != nil {
 		log.Printf("worker %s: keep public base: %v", id, err)
 	}
 	r.rdb.ZAdd(ctx, workersBySeen, redis.Z{Score: float64(time.Now().Unix()), Member: id})
+}
+
+func hello2Key(id string) string { return "worker:" + id + ":hello2" }
+
+// rememberHello2 records that a worker says hello with a nonce, after which
+// a hello without one is refused for it.
+func (r *Registry) rememberHello2(ctx context.Context, id string) {
+	r.rdb.Set(ctx, hello2Key(id), 1, 0)
+}
+
+func (r *Registry) speaksHello2(ctx context.Context, id string) bool {
+	n, err := r.rdb.Exists(ctx, hello2Key(id)).Result()
+	return err == nil && n == 1
+}
+
+// SignsDomain is whether a worker verifies tickets under TicketDomain.
+func (r *Registry) SignsDomain(id string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	w := r.workers[id]
+	return w != nil && w.Domain
 }
 
 // Detach drops a link; the worker's facts stay, its liveness does not.
@@ -194,6 +218,7 @@ func (r *Registry) Cull(ctx context.Context, now time.Time, maxAge time.Duration
 		if err := r.enrollments.Forget(ctx, id); err != nil {
 			log.Printf("worker %s: forget enrollment: %v", id, err)
 		}
+		r.rdb.Del(ctx, hello2Key(id))
 		r.rdb.ZRem(ctx, workersBySeen, id)
 		log.Printf("worker %s silent for over %s; forgotten", id, maxAge)
 	}

@@ -135,7 +135,7 @@ func (s *Service) ProbeList(infohash, audience string) []ProbeTarget {
 			Audience: audience,
 			WorkerID: w.ID,
 			Exp:      now.Add(90 * time.Second).Unix(),
-		})
+		}, w.Domain)
 		if err != nil {
 			continue
 		}
@@ -515,7 +515,7 @@ func (s *Service) grant(job *JobRecord, file *FileEntry) (*Grant, error) {
 		Audience:  job.Audience,
 		WorkerID:  job.WorkerID,
 		Exp:       exp.Unix(),
-	})
+	}, worker.Domain)
 	if err != nil {
 		return nil, err
 	}

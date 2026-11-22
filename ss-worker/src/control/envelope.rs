@@ -113,11 +113,19 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     std::fs::rename(&tmp, path)
 }
 
-pub fn verify(envelope: &Envelope, key: &VerifyingKey, worker_id: &str, nonces: &NonceStore) -> anyhow::Result<Job> {
+pub const JOB_DOMAIN: &[u8] = b"juntos-job-v1\n";
+
+/// `domain` is the server's word in the welcome that it signs jobs under
+/// [`JOB_DOMAIN`]; then a bare signature is refused.
+pub fn verify(envelope: &Envelope, key: &VerifyingKey, worker_id: &str, nonces: &NonceStore, domain: bool) -> anyhow::Result<Job> {
     let payload = B64.decode(&envelope.payload).context("envelope payload")?;
     let sig = B64.decode(&envelope.sig).context("envelope signature")?;
     let signature = Signature::from_slice(&sig).context("signature length")?;
-    key.verify_strict(&payload, &signature).context("envelope signature")?;
+    if domain {
+        key.verify_strict(&[JOB_DOMAIN, &payload].concat(), &signature).context("envelope signature")?;
+    } else {
+        key.verify_strict(&payload, &signature).context("envelope signature")?;
+    }
     let job: Job = serde_json::from_slice(&payload).context("job payload")?;
     if job.worker_id != worker_id {
         bail!("job is for another worker");
@@ -144,6 +152,11 @@ mod tests {
     fn envelope(job: &Job, key: &SigningKey) -> Envelope {
         let payload = serde_json::to_vec(job).unwrap();
         Envelope { payload: B64.encode(&payload), sig: B64.encode(key.sign(&payload).to_bytes()) }
+    }
+
+    fn domain_envelope(job: &Job, key: &SigningKey, domain: &[u8]) -> Envelope {
+        let payload = serde_json::to_vec(job).unwrap();
+        Envelope { payload: B64.encode(&payload), sig: B64.encode(key.sign(&[domain, &payload].concat()).to_bytes()) }
     }
 
     fn job(worker: &str, nonce: &str) -> Job {
@@ -174,14 +187,27 @@ mod tests {
         let key = SigningKey::generate(&mut rand::thread_rng());
         let vk = key.verifying_key();
         let e = envelope(&job("w1", "n1"), &key);
-        assert!(verify(&e, &vk, "w1", &nonces).is_ok());
-        assert!(verify(&e, &vk, "w1", &nonces).is_err(), "replay");
-        assert!(verify(&envelope(&job("w2", "n2"), &key), &vk, "w1", &nonces).is_err(), "other worker");
+        assert!(verify(&e, &vk, "w1", &nonces, false).is_ok());
+        assert!(verify(&e, &vk, "w1", &nonces, false).is_err(), "replay");
+        assert!(verify(&envelope(&job("w2", "n2"), &key), &vk, "w1", &nonces, false).is_err(), "other worker");
         let mut url = job("w1", "n3");
         url.infohash = Some("http://evil".into());
-        assert!(verify(&envelope(&url, &key), &vk, "w1", &nonces).is_err(), "url instead of hash");
+        assert!(verify(&envelope(&url, &key), &vk, "w1", &nonces, false).is_err(), "url instead of hash");
         let reopened = NonceStore::open(dir.clone());
-        assert!(verify(&envelope(&job("w1", "n1"), &key), &vk, "w1", &reopened).is_err(), "replay after restart");
+        assert!(verify(&envelope(&job("w1", "n1"), &key), &vk, "w1", &reopened, false).is_err(), "replay after restart");
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn under_the_domain_only_a_job_signature_passes() {
+        let dir = std::env::temp_dir().join(format!("ssw-nonce-domain-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let nonces = NonceStore::open(dir.clone());
+        let key = SigningKey::generate(&mut rand::thread_rng());
+        let vk = key.verifying_key();
+        assert!(verify(&envelope(&job("w1", "d1"), &key), &vk, "w1", &nonces, true).is_err(), "bare");
+        assert!(verify(&domain_envelope(&job("w1", "d2"), &key, crate::ticket::TICKET_DOMAIN), &vk, "w1", &nonces, true).is_err(), "ticket domain");
+        assert!(verify(&domain_envelope(&job("w1", "d3"), &key, JOB_DOMAIN), &vk, "w1", &nonces, true).is_ok());
         let _ = std::fs::remove_file(&dir);
     }
 }
