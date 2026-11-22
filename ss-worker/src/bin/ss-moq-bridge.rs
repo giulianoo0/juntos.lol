@@ -132,6 +132,59 @@ fn tag_peer(head: &[u8], peer: IpAddr) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Cloudflare's published ranges (https://www.cloudflare.com/ips/), the only
+/// peers whose CF-Connecting-IP is believed, as in the app.
+const CLOUDFLARE: &[&str] = &[
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+    "2a06:98c0::/29", "2c0f:f248::/32",
+];
+
+fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
+    let Some((net, bits)) = prefix.split_once('/') else { return false };
+    let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u32>()) else { return false };
+    match (ip.to_canonical(), net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => bits <= 32 && (u32::from(a) ^ u32::from(b)).checked_shr(32 - bits).unwrap_or(0) == 0,
+        (IpAddr::V6(a), IpAddr::V6(b)) => bits <= 128 && (u128::from(a) ^ u128::from(b)).checked_shr(128 - bits).unwrap_or(0) == 0,
+        _ => false,
+    }
+}
+
+fn from_cloudflare(ip: IpAddr) -> bool {
+    CLOUDFLARE.iter().any(|prefix| in_prefix(ip, prefix))
+}
+
+/// A peer on this machine or its private network is the reverse proxy.
+fn is_proxy(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn header(head: &[u8], name: &str) -> Option<IpAddr> {
+    let text = std::str::from_utf8(head).ok()?;
+    text.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().parse().ok()).flatten()
+    })
+}
+
+/// Who is on the other end: the TCP peer, or behind the proxy the address it
+/// saw, and behind Cloudflare the one the edge vouches for.
+fn client(peer: IpAddr, head: &[u8]) -> IpAddr {
+    if !is_proxy(peer) {
+        return peer;
+    }
+    let Some(seen) = header(head, "x-real-ip") else { return peer };
+    if from_cloudflare(seen) {
+        return header(head, "cf-connecting-ip").unwrap_or(seen);
+    }
+    seen
+}
+
 async fn front(public: TcpListener, inner: SocketAddr) {
     let seats = Seats::default();
     loop {
@@ -143,21 +196,21 @@ async fn front(public: TcpListener, inner: SocketAddr) {
                 continue;
             }
         };
-        let from = source(peer.ip());
-        let Some(seat) = seats.take(&[(from.to_string(), CONNECTIONS_PER_SOURCE), (String::new(), CONNECTIONS)]) else {
-            tracing::debug!(%from, "too many connections");
+        let Some(total) = seats.take(&[(String::new(), CONNECTIONS)]) else {
+            tracing::debug!("too many connections");
             continue;
         };
+        let seats = seats.clone();
         tokio::spawn(async move {
-            let _seat = seat;
-            if let Err(err) = splice(client, from, inner).await {
+            let _total = total;
+            if let Err(err) = splice(client, peer.ip(), inner, seats).await {
                 tracing::debug!(%err, "connection dropped at the door");
             }
         });
     }
 }
 
-async fn splice(mut client: TcpStream, from: IpAddr, inner: SocketAddr) -> anyhow::Result<()> {
+async fn splice(mut client: TcpStream, peer: IpAddr, inner: SocketAddr, seats: Seats) -> anyhow::Result<()> {
     let mut head = Vec::with_capacity(2048);
     tokio::time::timeout(HEAD_DEADLINE, async {
         let mut buf = [0u8; 2048];
@@ -173,6 +226,10 @@ async fn splice(mut client: TcpStream, from: IpAddr, inner: SocketAddr) -> anyho
     })
     .await
     .context("request head deadline")??;
+    let from = source(self::client(peer, &head));
+    let _seat = seats
+        .take(&[(from.to_string(), CONNECTIONS_PER_SOURCE)])
+        .context("too many connections from one source")?;
     let head = tag_peer(&head, from).context("malformed request line")?;
     let mut upstream = TcpStream::connect(inner).await?;
     client.set_nodelay(true)?;
@@ -370,6 +427,18 @@ mod tests {
         assert!(elsewhere.write().is_none());
         let watching = open(r#"{"b":"juntos/ROOM/secret","u":"https://relay/sub","e":99999999999}"#);
         assert!(watching.write().is_none());
+    }
+
+    #[test]
+    fn behind_the_proxy_the_client_is_who_the_edge_vouches_for() {
+        let head = b"GET /?t=a HTTP/1.1\r\nHost: b\r\nX-Real-IP: 173.245.48.9\r\nCF-Connecting-IP: 203.0.113.5\r\n\r\n";
+        let proxy: IpAddr = "172.18.0.1".parse().unwrap();
+        assert_eq!(client(proxy, head), "203.0.113.5".parse::<IpAddr>().unwrap());
+        let forged = b"GET / HTTP/1.1\r\nX-Real-IP: 198.51.100.4\r\nCF-Connecting-IP: 203.0.113.5\r\n\r\n";
+        assert_eq!(client(proxy, forged), "198.51.100.4".parse::<IpAddr>().unwrap());
+        let direct: IpAddr = "198.51.100.8".parse().unwrap();
+        assert_eq!(client(direct, head), direct);
+        assert_eq!(client(proxy, b"GET / HTTP/1.1\r\n\r\n"), proxy);
     }
 
     #[test]
