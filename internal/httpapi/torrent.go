@@ -63,6 +63,11 @@ func RegisterTorrentRoutes(rg *gin.RouterGroup, cfg config.Config, access Torren
 		if fleet == nil {
 			fleet = []worker.FleetMember{}
 		}
+		// Anyone may read this: which build a worker runs and since when
+		// only help someone looking for one to attack.
+		for i := range fleet {
+			fleet[i].Version, fleet[i].UptimeSecs = "", 0
+		}
 		c.JSON(http.StatusOK, gin.H{"capacity": access.Service.Capacity(), "workers": fleet})
 	})
 	group := rg.Group("/torrents", limitBody(maxTorrentBodyBytes))
