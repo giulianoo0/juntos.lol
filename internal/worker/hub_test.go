@@ -217,3 +217,31 @@ func TestDispatchForgetsItsWaiterOnEveryExit(t *testing.T) {
 	defer l.mu.Unlock()
 	require.Empty(t, l.pending)
 }
+
+func TestLinksWaitingForTheirHelloAreCapped(t *testing.T) {
+	_, _, url := newHubServer(t, "s3cret")
+	for i := 0; i < maxUnadmittedPerIP; i++ {
+		dialWorker(t, url)
+	}
+	_, resp, err := websocket.DefaultDialer.Dial(url, nil)
+	require.Error(t, err)
+	require.Equal(t, 429, resp.StatusCode)
+}
+
+func TestAPageCannotOpenTheLink(t *testing.T) {
+	_, _, url := newHubServer(t, "s3cret")
+	_, resp, err := websocket.DefaultDialer.Dial(url, map[string][]string{"Origin": {"https://evil.example"}})
+	require.Error(t, err)
+	require.Equal(t, 403, resp.StatusCode)
+}
+
+func TestAHelloLargerThanAHelloIsCutOff(t *testing.T) {
+	_, _, url := newHubServer(t, "s3cret")
+	w := dialWorker(t, url)
+	h := w.hello("", "s3cret")
+	h["version"] = strings.Repeat("x", helloBytes)
+	require.NoError(t, w.conn.WriteJSON(h))
+	_ = w.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, err := w.conn.ReadMessage()
+	require.Error(t, err)
+}
