@@ -148,3 +148,25 @@ func TestCopyLinkButtonAnswersWithTheLink(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `{"type":4,"data":{"flags":64,"content":"https://juntos.test/room/ROOM1234"}}`, w.Body.String())
 }
+
+func TestInteractionsRefuseAReplayedCall(t *testing.T) {
+	handler, key, _, _ := newHandler(t)
+	body := `{"type":1}`
+	old := strconv.FormatInt(time.Now().Add(-6*time.Minute).Unix(), 10)
+	request := httptest.NewRequest(http.MethodPost, "/api/discord/interactions", bytes.NewBufferString(body))
+	request.Header.Set("X-Signature-Ed25519", hex.EncodeToString(ed25519.Sign(key, []byte(old+body))))
+	request.Header.Set("X-Signature-Timestamp", old)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	require.Equal(t, http.StatusUnauthorized, w.Code, "assinatura válida, mas velha demais")
+}
+
+func TestJuntosNewOpensOnlySoManyRoomsPerPersonAnHour(t *testing.T) {
+	handler, key, rooms, _ := newHandler(t)
+	for range roomsPerUser + 1 {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, signed(t, key, newCommand))
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+	require.Len(t, rooms.got, roomsPerUser)
+}
