@@ -46,6 +46,23 @@ const REENROLL_BUDGET: u32 = 3;
 const UNKNOWN_WORKER: &str = "unknown_worker";
 const CAPS: &[&str] = &["sigdomain"];
 
+/// The link carries the enrollment token and every job: in the clear only
+/// to the same machine, a private network or a Compose service.
+fn plaintext_allowed(server_url: &str) -> anyhow::Result<bool> {
+    let url = url::Url::parse(server_url).context("SS_WORKER_SERVER_URL")?;
+    match url.scheme() {
+        "wss" => return Ok(true),
+        "ws" => {}
+        other => anyhow::bail!("SS_WORKER_SERVER_URL scheme {other} is neither wss nor ws"),
+    }
+    Ok(match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Some(url::Host::Domain(name)) => name == "localhost" || !name.contains('.'),
+        None => false,
+    })
+}
+
 /// A hello the server turned away, carrying the reason verbatim so the
 /// reconnect loop can tell a stale identity from a passing refusal.
 #[derive(Debug)]
@@ -90,6 +107,9 @@ impl Control {
         acme: Option<Arc<crate::http::acme::Acme>>,
         drain: Arc<Notify>,
     ) -> anyhow::Result<Self> {
+        if !plaintext_allowed(&cfg.server_url)? {
+            anyhow::bail!("SS_WORKER_SERVER_URL must be wss:// unless the server is on this machine, a private network or a Compose service");
+        }
         let identity = Identity::load_or_create(&cfg.data_dir.join("identity.json"))?;
         *app.worker_id.write() = identity.worker_id.clone();
         *app.server_key.write() = identity.server_key()?;
@@ -184,6 +204,11 @@ impl Control {
         let server_pubkey = msg["serverPubkey"].as_str().context("welcome without serverPubkey")?;
         let key = identity::parse_pubkey(server_pubkey)?;
         let mut id = self.identity.lock();
+        if let Some(pinned) = id.server_pubkey.as_deref() {
+            if pinned != server_pubkey {
+                anyhow::bail!("server key differs from the one pinned in identity.json; refusing (remove identity.json to trust a new server)");
+            }
+        }
         self.sig_domain.store(msg["sigDomain"].as_bool().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
         let changed = id.worker_id != worker_id || id.server_pubkey.as_deref() != Some(server_pubkey);
         id.worker_id = worker_id.to_string();
@@ -349,6 +374,17 @@ mod tests {
         for reason in ["hello_incomplete", "hello_clock_skew", "hello_signature", "enrollment_refused", "revoked", "draining", "version_refused", "", "unknown_worker "] {
             assert_eq!(after_reject(reason, true, 0), AfterReject::Retry, "{reason}");
         }
+    }
+
+    #[test]
+    fn the_link_goes_in_the_clear_only_inside() {
+        for ok in ["wss://juntos.lol/ws/worker-link", "ws://app:8080/ws/worker-link", "ws://127.0.0.1:8090/x", "ws://10.0.0.2/x", "ws://100.124.63.81/x", "ws://[::1]:8090/x", "ws://localhost/x"] {
+            assert!(plaintext_allowed(ok).unwrap(), "{ok}");
+        }
+        for bad in ["ws://juntos.lol/ws/worker-link", "ws://158.69.0.102:8080/x", "ws://[2a01:4f8::1]/x"] {
+            assert!(!plaintext_allowed(bad).unwrap(), "{bad}");
+        }
+        assert!(plaintext_allowed("http://juntos.lol").is_err());
     }
 
     #[test]
