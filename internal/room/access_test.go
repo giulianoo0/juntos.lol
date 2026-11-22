@@ -44,10 +44,10 @@ func TestPasswordHashVerifies(t *testing.T) {
 	hash, err := HashPassword("pipoca 123")
 	require.NoError(t, err)
 	require.Contains(t, hash, "$argon2id$")
-	require.True(t, VerifyPassword("pipoca 123", hash))
-	require.False(t, VerifyPassword("pipoca 124", hash))
-	require.False(t, VerifyPassword("pipoca 123", ""))
-	require.False(t, VerifyPassword("pipoca 123", "$argon2id$garbage"))
+	require.True(t, verified(t, "pipoca 123", hash))
+	require.False(t, verified(t, "pipoca 124", hash))
+	require.False(t, verified(t, "pipoca 123", ""))
+	require.False(t, verified(t, "pipoca 123", "$argon2id$garbage"))
 
 	again, err := HashPassword("pipoca 123")
 	require.NoError(t, err)
@@ -60,4 +60,27 @@ func TestValidJoinMode(t *testing.T) {
 	}
 	require.False(t, ValidJoinMode(""))
 	require.False(t, ValidJoinMode("secret"))
+}
+
+func verified(t *testing.T, password, encoded string) bool {
+	t.Helper()
+	ok, err := VerifyPassword(password, encoded)
+	require.NoError(t, err)
+	return ok
+}
+
+func TestHashingWaitsBrieflyForASlotThenGivesUp(t *testing.T) {
+	previous, previousWait := argonSlots, argonWait
+	argonSlots, argonWait = make(chan struct{}, 1), 20*time.Millisecond
+	t.Cleanup(func() { argonSlots, argonWait = previous, previousWait })
+	argonSlots <- struct{}{}
+
+	_, err := HashPassword("pipoca")
+	require.ErrorIs(t, err, ErrPasswordBusy)
+	_, err = VerifyPassword("pipoca", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5")
+	require.ErrorIs(t, err, ErrPasswordBusy)
+
+	<-argonSlots
+	_, err = HashPassword("pipoca")
+	require.NoError(t, err)
 }

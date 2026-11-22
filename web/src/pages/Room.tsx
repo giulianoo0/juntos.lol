@@ -234,7 +234,7 @@ export function RoomPage({ id, onInCall }: { id: string; onInCall: (inCall: bool
         const ticket = async () => { if (joinMode === 'password') await requestJoinTicket(id, password) }
         void ensureHuman().then(ticket).then(go).catch((error: unknown) => {
           const code = error instanceof Error ? error.message : 'failed'
-          setEntryError(t(code === 'bad_password' ? 'room.badPassword' : code === 'too_many_attempts' ? 'room.tooManyAttempts' : code === 'human_failed' ? 'human.failed' : 'room.error'))
+          setEntryError(t(code === 'bad_password' ? 'room.badPassword' : code === 'too_many_attempts' ? 'room.tooManyAttempts' : code === 'busy' ? 'room.busy' : code === 'human_failed' ? 'human.failed' : 'room.error'))
         }).finally(() => setBusy(false))
       },
     }
@@ -1023,7 +1023,10 @@ function ConnectedRoom({ roomId, initialRoom, roomName, nickname, initialMedia, 
       setAccess: (mode, password) => {
         void setRoomAccess(room.id, sync.memberId, sync.capability, mode, password)
           .then(() => sync.refreshRoom())
-          .catch(() => toast(t('room.changeFailed')))
+          .catch((error: unknown) => {
+            const reason = error instanceof Error ? error.message : ''
+            toast(t(reason === 'password_too_short' ? 'landing.passwordShort' : reason === 'busy' ? 'room.busy' : 'room.changeFailed'))
+          })
       },
       closeStage: (stage) => {
         if (stage.kind === 'screen' && stage.ownerId === sync.memberId) { screenShare.stop(); return }

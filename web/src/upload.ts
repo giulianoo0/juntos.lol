@@ -205,7 +205,10 @@ async function createRoom(nickname: string, name?: string, password?: string): P
     forgetHuman()
     response = await post()
   }
-  if (!response.ok) throw new Error('create room failed')
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { error?: string } | null
+    throw new Error(body?.error === 'password_too_short' || body?.error === 'busy' ? body.error : 'create room failed')
+  }
   const created = await response.json() as CreateRoomResponse
   rememberOwnerToken(created)
   return created

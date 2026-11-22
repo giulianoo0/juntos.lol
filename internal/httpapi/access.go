@@ -4,13 +4,33 @@ import (
 	"errors"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/giulianoo0/ss/internal/clientip"
 	"github.com/giulianoo0/ss/internal/room"
 )
 
-const maxPasswordBytes = 128
+const (
+	maxPasswordBytes = 128
+	// minPasswordChars is the shortest password a room is given.
+	minPasswordChars = 6
+	// accessChangesPerIP bounds a host flipping the door, which may hash.
+	accessChangesPerIP = 20
+)
+
+// passwordBusy answers a request whose password could not be hashed or
+// checked because every slot stayed taken: try again in a moment.
+func passwordBusy(c *gin.Context) {
+	c.Header("Retry-After", "2")
+	c.JSON(http.StatusServiceUnavailable, gin.H{"error": "busy"})
+}
+
+// shortPassword says whether a new password is too short to be given.
+func shortPassword(password string) bool {
+	return utf8.RuneCountInString(password) < minPasswordChars
+}
 
 // joinAccess reads the door a new room asks for. A password alone means a
 // password room; a password room without one is refused. It writes the 400
@@ -26,9 +46,17 @@ func joinAccess(c *gin.Context, mode, password string) (room.Access, bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return room.Access{}, false
 	}
+	if mode == room.JoinPassword && shortPassword(password) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password_too_short"})
+		return room.Access{}, false
+	}
 	access := room.Access{Mode: mode}
 	if mode == room.JoinPassword {
 		hash, err := room.HashPassword(password)
+		if errors.Is(err, room.ErrPasswordBusy) {
+			passwordBusy(c)
+			return room.Access{}, false
+		}
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			return room.Access{}, false
@@ -53,7 +81,8 @@ func roomCreationLimit(perHour int, behindEdge bool) gin.HandlerFunc {
 
 // setRoomAccess is the host changing who gets in. Turning a password on
 // needs a password, unless the room already has one from before.
-func setRoomAccess(store *room.Store, authorizer memberAuthorizer, notify func(roomID string)) gin.HandlerFunc {
+func setRoomAccess(store *room.Store, authorizer memberAuthorizer, notify func(roomID string), behindEdge bool) gin.HandlerFunc {
+	changes := newWindowLimiter(accessChangesPerIP, joinAttemptWindow)
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxJoinBodyBytes)
 		var request struct {
@@ -67,6 +96,10 @@ func setRoomAccess(store *room.Store, authorizer memberAuthorizer, notify func(r
 			return
 		}
 		roomID := c.Param("id")
+		if !changes.allow(roomID + "|" + clientip.Subscriber(requestIP(c.Request, behindEdge))) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_attempts"})
+			return
+		}
 		storedRoom, err := store.Get(c.Request.Context(), roomID)
 		if errors.Is(err, room.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "room_not_found"})
