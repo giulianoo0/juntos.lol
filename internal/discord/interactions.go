@@ -14,7 +14,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,6 +46,17 @@ const interactionTokenLife = 15 * time.Minute
 
 const maxInteractionBytes = 64 << 10
 
+// maxSignatureSkew is how far a call's signed timestamp may sit from now: a
+// captured call replayed later is refused.
+const maxSignatureSkew = 5 * time.Minute
+
+// roomsPerUser bounds the rooms one Discord account opens with /juntos new
+// in roomsWindow.
+const (
+	roomsPerUser = 5
+	roomsWindow  = time.Hour
+)
+
 const (
 	interactionPing      = 1
 	interactionCommand   = 2
@@ -72,6 +85,9 @@ type Handler struct {
 	// Origin is the site's public origin, for the links the app hands out.
 	Origin string
 	Now    func() time.Time
+
+	createdMu sync.Mutex
+	created   map[string][]time.Time
 }
 
 // Verify checks Discord's signature over the timestamp and the raw body.
@@ -122,7 +138,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !Verify(h.PublicKey, r.Header.Get("X-Signature-Ed25519"), r.Header.Get("X-Signature-Timestamp"), body) {
+	timestamp := r.Header.Get("X-Signature-Timestamp")
+	if !Verify(h.PublicKey, r.Header.Get("X-Signature-Ed25519"), timestamp, body) || !recent(timestamp, time.Now()) {
 		http.Error(w, "invalid request signature", http.StatusUnauthorized)
 		return
 	}
@@ -160,6 +177,10 @@ func (h *Handler) command(w http.ResponseWriter, ctx context.Context, call inter
 		case "senha":
 			request.Password = value
 		}
+	}
+	if who := clicker(call); who == nil || !h.mayCreate(who.ID, time.Now()) {
+		writeJSON(w, ephemeral("Você já criou salas demais nesta hora. Tente mais tarde."))
+		return
 	}
 	created, err := h.Rooms.CreateRoom(ctx, request)
 	if errors.Is(err, ErrPasswordTooShort) {
@@ -214,6 +235,46 @@ func (h *Handler) component(w http.ResponseWriter, ctx context.Context, call int
 		return
 	}
 	writeJSON(w, ephemeral(h.Origin+"/room/"+roomID))
+}
+
+// recent says whether a signed timestamp is close enough to now.
+func recent(timestamp string, now time.Time) bool {
+	unix, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	skew := now.Sub(time.Unix(unix, 0))
+	return skew <= maxSignatureSkew && skew >= -maxSignatureSkew
+}
+
+// mayCreate spends one of the rooms userID may open this hour.
+func (h *Handler) mayCreate(userID string, now time.Time) bool {
+	if userID == "" {
+		return false
+	}
+	h.createdMu.Lock()
+	defer h.createdMu.Unlock()
+	if h.created == nil {
+		h.created = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-roomsWindow)
+	for id, times := range h.created {
+		if len(times) == 0 || !times[len(times)-1].After(cutoff) {
+			delete(h.created, id)
+		}
+	}
+	recent := h.created[userID][:0]
+	for _, at := range h.created[userID] {
+		if at.After(cutoff) {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= roomsPerUser {
+		h.created[userID] = recent
+		return false
+	}
+	h.created[userID] = append(recent, now)
+	return true
 }
 
 func (h *Handler) now() time.Time {
