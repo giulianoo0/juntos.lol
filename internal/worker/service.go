@@ -624,18 +624,20 @@ func (s *Service) Charge(workerID string, hb Heartbeat) {
 			}
 		}
 	}
+	// Only torrents a job here asked for are counted, and only they leave a
+	// mark in Redis: a worker cannot grow the keyspace with made-up hashes.
 	for _, t := range hb.Torrents {
-		delta := s.Registry.ChargeMark(ctx, workerID, t.Infohash, t.HaveBytes)
-		if delta <= 0 {
-			continue
-		}
 		var owner *JobRecord
 		for _, job := range jobs {
-			if job.Infohash == t.Infohash && (owner == nil || job.CreatedAt.Before(owner.CreatedAt)) {
+			if job.Infohash != "" && job.Infohash == t.Infohash && (owner == nil || job.CreatedAt.Before(owner.CreatedAt)) {
 				owner = job
 			}
 		}
 		if owner == nil {
+			continue
+		}
+		delta := s.Registry.ChargeMark(ctx, workerID, t.Infohash, t.HaveBytes)
+		if delta <= 0 {
 			continue
 		}
 		if size := selectedSize(owner); size > 0 && delta > size {
