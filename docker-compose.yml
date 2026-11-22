@@ -155,6 +155,7 @@ services:
       context: .
       dockerfile: ss-worker/Dockerfile
     entrypoint: ["ss-moq-bridge"]
+    user: "10001:10001"
     restart: unless-stopped
     logging:
       driver: json-file

@@ -96,7 +96,7 @@ impl Acme {
             )
             .await?;
         std::fs::create_dir_all(self.dir())?;
-        std::fs::write(&path, serde_json::to_string(&creds)?)?;
+        write_private(&path, serde_json::to_string(&creds)?.as_bytes())?;
         Ok(account)
     }
 
@@ -166,7 +166,7 @@ impl Acme {
         self.slot.install(chain, key)?;
         std::fs::create_dir_all(self.dir())?;
         std::fs::write(self.dir().join("cert.pem"), &cert_pem)?;
-        std::fs::write(self.dir().join("key.pem"), &key_pem)?;
+        write_private(&self.dir().join("key.pem"), key_pem.as_bytes())?;
         self.save_state(&State { cert_id, replaced: false })?;
         tracing::info!(not_after = ?self.slot.not_after(), "certificate installed");
         Ok(())
@@ -238,3 +238,12 @@ pub fn ip_names(cfg: &WorkerConfig) -> Vec<String> {
     }
     names
 }
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+

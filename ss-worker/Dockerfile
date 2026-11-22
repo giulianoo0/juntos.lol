@@ -54,5 +54,9 @@ RUN curl -fsSL -o /usr/local/bin/yt-dlp \
 
 COPY --from=build /src/target/release/ss-worker /usr/local/bin/ss-worker
 COPY --from=build /src/target/release/ss-moq-bridge /usr/local/bin/ss-moq-bridge
+COPY ss-worker/entrypoint.sh /usr/local/bin/ss-worker-entrypoint
+RUN groupadd --system --gid 10001 ssworker \
+	&& useradd --system --uid 10001 --gid ssworker --home-dir /var/lib/ss-worker --shell /usr/sbin/nologin ssworker \
+	&& mkdir -p /var/lib/ss-worker && chown ssworker:ssworker /var/lib/ss-worker /usr/local/bin/yt-dlp
 WORKDIR /var/lib/ss-worker
-ENTRYPOINT ["ss-worker"]
+ENTRYPOINT ["ss-worker-entrypoint", "ss-worker"]
