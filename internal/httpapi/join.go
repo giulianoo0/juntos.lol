@@ -117,21 +117,23 @@ func ClientIP(behindEdge bool) func(*http.Request) string {
 	return func(r *http.Request) string { return requestIP(r, behindEdge) }
 }
 
-// requestIP is the client's address. Behind Cloudflare that is the edge's
-// CF-Connecting-IP, but only on a request Cloudflare brought: the origin
-// answers anyone who finds it, and they write the header themselves.
+// requestIP is the client's address, the one every limit, ban and cookie
+// here keys on. Behind Cloudflare that is the edge's CF-Connecting-IP, but
+// only on a request Cloudflare brought: the origin answers anyone who finds
+// it, and they write the header themselves. Who brought it is the nginx's
+// X-Real-IP, or the socket itself when nothing stands in front.
 func requestIP(r *http.Request, behindEdge bool) string {
 	if !behindEdge {
 		return socketHost(r)
 	}
 	peer := strings.TrimSpace(r.Header.Get(proxyPeerHeader))
-	if ip := strings.TrimSpace(r.Header.Get(clientIPHeader)); ip != "" && (peer == "" || fromCloudflare(peer)) {
+	if peer == "" {
+		peer = socketHost(r)
+	}
+	if ip := strings.TrimSpace(r.Header.Get(clientIPHeader)); ip != "" && fromCloudflare(peer) {
 		return ip
 	}
-	if peer != "" {
-		return peer
-	}
-	return socketHost(r)
+	return peer
 }
 
 func socketHost(r *http.Request) string {
