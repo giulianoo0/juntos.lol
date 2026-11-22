@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -148,4 +149,71 @@ func TestHubDisabledWithoutSecret(t *testing.T) {
 	_, resp, err := websocket.DefaultDialer.Dial(url, nil)
 	require.Error(t, err)
 	require.Equal(t, 404, resp.StatusCode)
+}
+
+func enrolled(t *testing.T, url string) (*fakeWorker, string) {
+	t.Helper()
+	w := dialWorker(t, url)
+	require.NoError(t, w.conn.WriteJSON(w.hello("", "s3cret")))
+	welcome := w.read(t)
+	require.Equal(t, "welcome", welcome["type"])
+	return w, welcome["workerId"].(string)
+}
+
+// A heartbeat callback that waits on a dispatch to the same worker (a room
+// lock held across Hub.Dispatch) must not freeze the link that carries the
+// dispatch's result.
+func TestHeartbeatCallbackWaitingOnADispatchDoesNotFreezeTheLink(t *testing.T) {
+	hub, _, url := newHubServer(t, "s3cret")
+	w, workerID := enrolled(t, url)
+	outcome := make(chan error, 1)
+	var once sync.Once
+	hub.OnHeartbeat(func(id string, _ Heartbeat) {
+		once.Do(func() {
+			res, err := hub.Dispatch(t0ctx(), Job{Kind: "select", JobID: "s1", WorkerID: id}, 3*time.Second)
+			if err == nil && !res.OK {
+				err = fmt.Errorf("refused")
+			}
+			outcome <- err
+		})
+	})
+	require.NoError(t, w.conn.WriteJSON(map[string]any{"type": "heartbeat", "ready": true}))
+	for {
+		frame := w.read(t)
+		if frame["type"] == "job" {
+			break
+		}
+	}
+	require.NoError(t, w.conn.WriteJSON(map[string]any{"type": "result", "jobId": "s1", "kind": "select", "ok": true}))
+	select {
+	case err := <-outcome:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch never heard its result")
+	}
+	_, ok := hub.registry.Get(workerID)
+	require.True(t, ok)
+}
+
+func TestDispatchForgetsItsWaiterOnEveryExit(t *testing.T) {
+	hub, registry, url := newHubServer(t, "s3cret")
+	w, workerID := enrolled(t, url)
+	go func() {
+		for {
+			_ = w.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, _, err := w.conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t0ctx(), 50*time.Millisecond)
+	defer cancel()
+	_, err := hub.Dispatch(ctx, Job{Kind: "select", JobID: "c1", WorkerID: workerID}, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = hub.Dispatch(t0ctx(), Job{Kind: "select", JobID: "t1", WorkerID: workerID}, 50*time.Millisecond)
+	require.Error(t, err)
+	l := registry.Link(workerID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	require.Empty(t, l.pending)
 }
