@@ -131,6 +131,8 @@ func (h *Hub) serve(conn *websocket.Conn) {
 	slog.Info("worker linked", "worker", workerID, "publicBase", hi.PublicBase, "version", hi.Version)
 	go l.writer()
 	defer l.close()
+	beats := make(chan Heartbeat, 1)
+	go h.digestBeats(l, beats)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		_, raw, err := conn.ReadMessage()
@@ -153,9 +155,7 @@ func (h *Hub) serve(conn *websocket.Conn) {
 			if !h.registry.Observe(ctx, workerID, l, hb) {
 				return
 			}
-			if h.onBeat != nil {
-				h.onBeat(workerID, hb)
-			}
+			queueBeat(beats, hb)
 			select {
 			case l.send <- []byte(`{"type":"ack"}`):
 			default:
@@ -203,6 +203,36 @@ func (h *Hub) admit(ctx context.Context, hi hello) (string, error) {
 		return "", errors.New("unknown_worker")
 	}
 	return hi.WorkerID, nil
+}
+
+// digestBeats hands each heartbeat to the callback off the read loop: the
+// callback may wait on a room lock held by a dispatch that waits on this very
+// link's next result. One goroutine per link keeps a worker's beats in order.
+func (h *Hub) digestBeats(l *link, beats <-chan Heartbeat) {
+	for {
+		select {
+		case <-l.closed:
+			return
+		case hb := <-beats:
+			if h.onBeat != nil {
+				h.onBeat(l.workerID, hb)
+			}
+		}
+	}
+}
+
+// queueBeat leaves only the newest beat waiting: each one is a full snapshot,
+// so a backlog behind a slow callback is worth nothing.
+func queueBeat(beats chan Heartbeat, hb Heartbeat) {
+	select {
+	case beats <- hb:
+	default:
+		select {
+		case <-beats:
+		default:
+		}
+		beats <- hb
+	}
 }
 
 func (l *link) writer() {
@@ -261,14 +291,12 @@ func (h *Hub) Dispatch(ctx context.Context, job Job, wait time.Duration) (Result
 	l.mu.Lock()
 	l.pending[job.JobID] = ch
 	l.mu.Unlock()
+	defer l.forget(job.JobID, ch)
 	select {
 	case l.send <- raw:
 	case <-l.closed:
 		return Result{}, ErrWorkerGone
 	case <-time.After(writeTimeout):
-		l.mu.Lock()
-		delete(l.pending, job.JobID)
-		l.mu.Unlock()
 		return Result{}, ErrWorkerGone
 	}
 	if wait <= 0 {
@@ -285,11 +313,17 @@ func (h *Hub) Dispatch(ctx context.Context, job Job, wait time.Duration) (Result
 	case <-ctx.Done():
 		return Result{}, ctx.Err()
 	case <-time.After(wait):
-		l.mu.Lock()
-		delete(l.pending, job.JobID)
-		l.mu.Unlock()
 		return Result{}, errors.New("worker_timeout")
 	}
+}
+
+// forget drops a dispatch's waiter unless a newer one took its job id.
+func (l *link) forget(jobID string, ch chan Result) {
+	l.mu.Lock()
+	if l.pending[jobID] == ch {
+		delete(l.pending, jobID)
+	}
+	l.mu.Unlock()
 }
 
 // Send fires a job without waiting for its result.
