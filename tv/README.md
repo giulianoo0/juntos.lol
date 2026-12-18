@@ -17,6 +17,13 @@ página faz tudo; o pacote só leva a casca, o ícone e o splash.
   `index.html` local redireciona para a página. `disableBackHistoryAPI: true`
   entrega a tecla Voltar (461) à página; o Magic Remote é ponteiro (eventos de
   mouse) em qualquer página.
+- **Android TV e TV boxes**: app nativo em Kotlin (`android/tv`, pacote
+  `lol.juntos.tv`), não é casca. Compose com as mesmas telas da `/tv`
+  (pareamento, home, sala só de espectador) e o player Media3 do app do celular
+  (`:player`), falando com o servidor pelas mesmas rotas (`/api/tv/*`, `/ws/tv`,
+  sala com `?tv=` e `client:"tv"`). Android 7+ (minSdk 24); aparece na tela
+  inicial do Android TV (banner) e no launcher comum das boxes. Tela
+  compartilhada, live do YouTube e vozes da chamada (MoQ) ainda não tocam nele.
 
 ## Build
 
@@ -30,6 +37,17 @@ Precisa do Tizen Studio em `~/tizen-studio` (ou `TIZEN_STUDIO`), de Java (o
 script acha o `openjdk@21` do Homebrew) e do `ares-package`
 (`npm i -g @webos-tools/cli`). Ícones e splash saem de `art/*.svg` com
 `tv/art/render.sh`.
+
+Android TV (de `android/`):
+
+```bash
+./gw :tv:assembleDebug                                  # contra o stack local (10.0.2.2:8090)
+./gw :tv:assembleDebug -Pjuntos.baseUrl=https://juntos.lol
+scripts/release-tv <versionCode> <versionName>          # assina e publica no prerelease android-tv
+```
+
+O app se atualiza sozinho pelo `latest.json` do prerelease `android-tv`. Banner
+e ícones saem de `art/banner.svg` e `art/icon.svg` com `tv/art/render.sh`.
 
 ## Instalar
 
@@ -51,6 +69,13 @@ ares-setup-device -a minha-tv -i "host=<ip-da-tv>" -i "port=9922" -i "username=p
 ares-novacom --device minha-tv --getkey        # passphrase que o app mostra
 ares-install -d minha-tv tv/dist/lol.juntos.tv_0.1.0_all.ipk
 ares-launch -d minha-tv lol.juntos.tv
+```
+
+Android TV ou box (Depuração USB/ADB ligada em Opções do desenvolvedor):
+
+```bash
+adb connect <ip-da-tv>:5555
+adb install -r juntos-tv.apk
 ```
 
 ## Debug

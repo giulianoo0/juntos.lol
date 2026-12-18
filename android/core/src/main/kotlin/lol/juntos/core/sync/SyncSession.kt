@@ -77,6 +77,8 @@ data class SessionRequest(
     val avatar: String? = null,
     /** Stable per install, so a second socket from this phone takes the seat over instead of doubling it. */
     val device: String? = null,
+    /** A linked TV's token: the socket signs in as its account, and the hello carries [ticket] from the cast. */
+    val tvToken: String? = null,
 )
 
 /** One member's socket to /ws/rooms/{id}, reconnecting on its own until closed. */

@@ -1,4 +1,4 @@
-package lol.juntos.app.home
+package lol.juntos.design
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.aspectRatio

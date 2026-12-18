@@ -24,6 +24,8 @@ data class Member(
     val accountId: Long? = null,
     val avatar: String? = null,
     val client: String? = null,
+    /** The seat a linked TV holds for its account. */
+    val tv: Boolean? = null,
 )
 
 @Serializable
@@ -98,6 +100,7 @@ data class RoomInfo(
     val joinMode: String? = null,
     val sourceMemberId: String? = null,
     val sourceOrigin: String? = null,
+    val sourceYielded: Boolean? = null,
     val mediaGeneration: Int = 0,
     val mediaVersion: Int? = null,
     val subsVersion: Int? = null,

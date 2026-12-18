@@ -60,6 +60,9 @@ interface JuntosPlayer : PlaybackTarget {
 
     /** Áudio estável: dialogue and explosions brought closer together, for this viewer alone. */
     fun setSteadyAudio(on: Boolean) = Unit
+
+    /** 0..1, the player's own level under the system's: a TV mixes the media against the voices. */
+    fun setVolume(volume: Float) = Unit
     fun release()
 }
 

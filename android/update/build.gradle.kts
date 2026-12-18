@@ -8,7 +8,8 @@ android {
     namespace = "lol.juntos.update"
     compileSdk = 36
     defaultConfig {
-        minSdk = 31
+        // The TV app runs on Android 7 boxes; the phone app keeps its own 31.
+        minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {

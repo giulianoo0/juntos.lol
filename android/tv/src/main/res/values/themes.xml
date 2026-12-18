@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The same ground as the splash, so opening never flashes white. -->
+    <style name="Theme.JuntosTv" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#0C0A0B</item>
+        <item name="android:colorBackground">#0C0A0B</item>
+    </style>
+</resources>

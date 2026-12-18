@@ -65,6 +65,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import lol.juntos.app.AppGraph
+import lol.juntos.design.Wordmark
 import lol.juntos.app.RoomEntry
 import lol.juntos.app.door
 import lol.juntos.app.room.JuntosSheet

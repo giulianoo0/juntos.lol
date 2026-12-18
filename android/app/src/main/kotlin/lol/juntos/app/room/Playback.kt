@@ -12,34 +12,17 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import lol.juntos.app.BuildConfig
 import lol.juntos.core.media.MediaPick
-import lol.juntos.core.media.mediaPick
-import lol.juntos.core.media.subtitleUrl
-import lol.juntos.core.model.RoomInfo
 import lol.juntos.core.sync.ReadyReport
 import lol.juntos.core.sync.SyncDriver
 import lol.juntos.core.sync.SyncSession
-import lol.juntos.core.sync.SyncState
-import lol.juntos.core.sync.expectedPositionMs
 import lol.juntos.core.sync.follow
 import lol.juntos.core.sync.reportReadiness
 import lol.juntos.player.JuntosPlayer
 import lol.juntos.player.MediaSource
 import lol.juntos.player.SidecarSubtitle
-
-/** The room's subtitles as the player fetches them, always the bucket's WebVTT: Portuguese on top. */
-internal fun roomSubtitles(room: RoomInfo): List<SidecarSubtitle> = room.subtitleTracks.orEmpty()
-    .sortedBy { subtitleRank(it.language, it.title) }
-    .mapNotNull { track -> subtitleUrl(room, track)?.let { SidecarSubtitle(it, track.language, subtitleLabel(track.title, track.language), "text/vtt") } }
-
-/** Where the room is now, on its own clock. */
-internal fun roomPositionMs(state: SyncState, nowMs: Long = System.currentTimeMillis()): Long =
-    state.playState?.let { expectedPositionMs(it, nowMs + state.serverOffsetMs) } ?: 0L
-
-/** Whether a loaded pick no longer answers for [room] at [positionMs]: other media, another region, or a reload the server asked for. */
-internal fun needsReload(loaded: MediaPick?, baseUrl: String, room: RoomInfo, positionMs: Long): MediaPick? {
-    val pick = mediaPick(baseUrl, room, positionMs, loaded?.regionN)
-    return pick.takeIf { it != loaded }
-}
+import lol.juntos.player.needsReload
+import lol.juntos.player.roomPositionMs
+import lol.juntos.player.roomSubtitles
 
 /**
  * Keeps [player] on the room while composed: loads the region holding the room's position when
@@ -54,7 +37,9 @@ internal fun FollowRoom(baseUrl: String, session: SyncSession, player: JuntosPla
             val now = session.state.value
             val own = host?.media?.value
             val ownRoom = now.room?.takeIf { own != null && it.sourceMemberId == now.memberId && it.mediaGeneration == own.generation }
-            val room = now.room?.takeIf { it.status == "ready" }
+            // Loaded before the welcome's play state, a paused room would open at 0 and stay there:
+            // the sync only corrects a paused player once, while it is still buffering.
+            val room = now.room?.takeIf { it.status == "ready" && now.playState != null }
             if (ownRoom != null && host != null) {
                 // The host plays its own cache, not the bucket.
                 val position = roomPositionMs(now)

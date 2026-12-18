@@ -310,6 +310,10 @@ class Media3Player(context: Context, private val client: OkHttpClient = OkHttpCl
         exo.trackSelectionParameters = params.build()
     }
 
+    override fun setVolume(volume: Float) {
+        exo.volume = volume.coerceIn(0f, 1f)
+    }
+
     override fun setSteadyAudio(on: Boolean) {
         steady.set(exo.audioSessionId, on)
         publish()

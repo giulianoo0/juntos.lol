@@ -58,7 +58,7 @@ fun mediaPick(baseUrl: String, room: RoomInfo, positionMs: Long, currentRegion: 
     return MediaPick(url, region?.startMs ?: room.mediaOffsetMs ?: 0, region?.n)
 }
 
-private fun encode(value: String) = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
+private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
 /** A room subtitle as WebVTT, ASS ones included (subtitleSource in web/src/player/Player.tsx); null before the bucket is known. */
 fun subtitleUrl(room: RoomInfo, track: TrackInfo): String? {

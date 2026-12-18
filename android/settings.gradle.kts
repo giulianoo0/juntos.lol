@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "Juntos"
-include(":core", ":design", ":player", ":update", ":producer", ":app")
+include(":core", ":design", ":player", ":update", ":producer", ":app", ":tv")

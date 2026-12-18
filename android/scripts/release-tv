@@ -1,0 +1,30 @@
+#!/bin/sh
+# The Android TV app, as scripts/release does the phone's: signs the release apk and publishes it
+# on the fixed-tag prerelease `android-tv` (never "latest"), then the latest.json its updater reads.
+#   android/scripts/release-tv <versionCode> <versionName> [minVersionCode]
+set -eu
+code=${1:?versionCode}
+name=${2:?versionName}
+repo=giulianoo0/juntos.lol
+min=${3:-$(curl -fsL "https://github.com/$repo/releases/download/android-tv/latest.json" 2>/dev/null | sed -n 's/.*"minVersionCode":\([0-9]*\).*/\1/p')}
+min=${min:-0}
+here=$(cd "$(dirname "$0")/.." && pwd)
+keys="$HOME/.android-juntos"
+JUNTOS_KEYSTORE="$keys/juntos-release.jks"
+JUNTOS_KEY_ALIAS=juntos
+JUNTOS_KEYSTORE_PASSWORD=$(cat "$keys/password")
+JUNTOS_KEY_PASSWORD=$JUNTOS_KEYSTORE_PASSWORD
+export JUNTOS_KEYSTORE JUNTOS_KEY_ALIAS JUNTOS_KEYSTORE_PASSWORD JUNTOS_KEY_PASSWORD
+"$here/gw" :tv:assembleRelease -Pjuntos.versionCode="$code" -Pjuntos.versionName="$name" --max-workers=2 -q
+out=$(mktemp -d)
+cp "$here/tv/build/outputs/apk/release/tv-release.apk" "$out/juntos-tv.apk"
+sha=$(shasum -a 256 "$out/juntos-tv.apk" | cut -d' ' -f1)
+printf '{"versionCode":%s,"versionName":"%s","url":"https://github.com/%s/releases/download/android-tv/juntos-tv.apk","sha256":"%s","minVersionCode":%s}\n' \
+  "$code" "$name" "$repo" "$sha" "$min" > "$out/latest.json"
+if ! gh release view android-tv --repo "$repo" >/dev/null 2>&1; then
+  gh release create android-tv --repo "$repo" --prerelease --latest=false --title "Android TV $name" --notes "Beta"
+fi
+gh release edit android-tv --repo "$repo" --prerelease --title "Android TV $name"
+gh release upload android-tv --repo "$repo" --clobber "$out/juntos-tv.apk"
+gh release upload android-tv --repo "$repo" --clobber "$out/latest.json"
+echo "Android TV $name ($code, mínimo $min) publicado, sha256 $sha"

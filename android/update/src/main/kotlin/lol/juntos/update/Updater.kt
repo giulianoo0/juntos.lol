@@ -7,6 +7,9 @@ import kotlinx.serialization.Serializable
 /** The prerelease of fixed tag `android`; never "latest", which the desktop links use. */
 const val MANIFEST_URL = "https://github.com/giulianoo0/juntos.lol/releases/download/android/latest.json"
 
+/** The TV app's own prerelease, `android-tv`. */
+const val TV_MANIFEST_URL = "https://github.com/giulianoo0/juntos.lol/releases/download/android-tv/latest.json"
+
 /** [minVersionCode]: anything older may not work with the server any more, and is asked to update. */
 @Serializable
 data class Release(val versionCode: Int, val versionName: String, val url: String, val sha256: String, val minVersionCode: Int = 0)

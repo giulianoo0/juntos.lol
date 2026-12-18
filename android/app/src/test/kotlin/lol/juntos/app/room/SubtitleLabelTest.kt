@@ -6,6 +6,8 @@ import lol.juntos.core.model.RoomPreparation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import lol.juntos.player.subtitleLabel
+import lol.juntos.player.subtitleRank
 
 class SubtitleLabelTest {
     @Test

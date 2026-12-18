@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.pm.PackageInfoCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +38,7 @@ class GithubUpdater(
     private val manifestUrl: String = MANIFEST_URL,
 ) : Updater {
     private val context = context.applicationContext
-    private val installed = this.context.packageManager.getPackageInfo(this.context.packageName, 0).longVersionCode
+    private val installed = PackageInfoCompat.getLongVersionCode(this.context.packageManager.getPackageInfo(this.context.packageName, 0))
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     override val state: StateFlow<UpdateState> = _state.asStateFlow()
 
@@ -120,8 +122,9 @@ class GithubUpdater(
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
             setSize(apk.length())
-            setInstallReason(PackageManager.INSTALL_REASON_USER)
-            setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) setInstallReason(PackageManager.INSTALL_REASON_USER)
+            // Older Android always asks; the TV app runs there too.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
         val id = installer.createSession(params)
         val verdict = async(start = CoroutineStart.UNDISPATCHED) {

@@ -79,6 +79,7 @@ class SocketSyncSession(
     private val scope = CoroutineScope(SupervisorJob() + dispatcher.limitedParallelism(1))
     private val socketUrl = baseUrl.toHttpUrl().newBuilder()
         .addPathSegment("ws").addPathSegment("rooms").addPathSegment(request.roomId)
+        .apply { request.tvToken?.let { addQueryParameter("tv", it) } }
         .build()
     private val _state = MutableStateFlow(SyncState())
     private val _events = MutableSharedFlow<SyncEvent>(extraBufferCapacity = 16)
@@ -191,7 +192,7 @@ class SocketSyncSession(
     private suspend fun connect() {
         if (halted) return
         // The socket only opens for a phone that passed the bot check lately.
-        human?.let { gate -> runCatching { gate.ensure() }.onFailure { if (it is CancellationException) throw it } }
+        if (request.tvToken == null) human?.let { gate -> runCatching { gate.ensure() }.onFailure { if (it is CancellationException) throw it } }
         if (halted) return
         opened = false
         welcomed = false
@@ -221,6 +222,20 @@ class SocketSyncSession(
         opened = true
         attempt = 0
         _state.update { it.copy(connection = Connection.Open) }
+        if (request.tvToken != null) {
+            // The account's name and face come from the token; nothing of this device goes with them.
+            socket?.send(frame("hello") {
+                put("nickname", request.nickname)
+                put("clientTimeMs", now())
+                put("client", "tv")
+                request.ticket?.let { put("ticket", it) }
+                seat?.let {
+                    put("memberId", it.memberId)
+                    put("capability", it.capability)
+                }
+            })
+            return
+        }
         socket?.send(frame("hello") {
             put("nickname", request.nickname)
             put("clientTimeMs", now())

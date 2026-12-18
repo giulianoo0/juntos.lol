@@ -7,8 +7,6 @@ import lol.juntos.core.model.MediaRegion
 import lol.juntos.core.model.RoomInfo
 import lol.juntos.core.model.RoomPreparation
 import lol.juntos.core.model.SwarmStats
-import lol.juntos.player.englishLanguageName
-import lol.juntos.player.languageLabel
 
 enum class StageStatus { Empty, Preparing, Ready, Failed }
 
@@ -116,44 +114,6 @@ fun preparationProgress(prep: RoomPreparation?, durationMs: Long = 0): Float? {
     if (target <= 0) return null
     return (received.toFloat() / target).coerceIn(0f, 1f)
 }
-
-private val PROVIDER = Regex("^[A-Za-z]{2,4}_")
-private val PARENS = Regex("\\(([^)]*)\\)")
-private val REGIONS = mapOf(
-    "brazil" to "Brasil", "brasil" to "Brasil", "portugal" to "Portugal", "european" to "Europa",
-    "latin america" to "América Latina", "spain" to "Espanha", "castilian" to "Espanha",
-    "simplified" to "Simplificado", "traditional" to "Tradicional", "hong kong" to "Hong Kong",
-    "cc" to "CC", "auto-generated" to "automática", "sdh" to "SDH", "forced" to "Forçada", "signs" to "Placas",
-)
-
-/**
- * A subtitle's name as people read it: "NF_Portuguese(Brazil)" is "Português (Brasil)",
- * YouTube's "Portuguese" is "Português"; a title that names something else stays.
- */
-fun subtitleLabel(title: String, language: String): String {
-    val cleaned = title.trim().replace(PROVIDER, "").replace('_', ' ').trim()
-    val extras = PARENS.findAll(cleaned).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
-    val base = cleaned.replace(PARENS, "").trim()
-    val english = englishLanguageName(language)
-    val named = languageLabel(language)
-    val plain = base.isEmpty() || base.equals(english, ignoreCase = true) || (named != null && base.equals(named, ignoreCase = true))
-    if (!plain) return cleaned.ifEmpty { title }
-    val name = named ?: base.ifEmpty { language }
-    if (extras.isEmpty()) return name
-    return "$name (${extras.joinToString(", ") { REGIONS[it.lowercase()] ?: it }})"
-}
-
-private fun isPortuguese(language: String) = language.lowercase().let { it == "por" || it == "pt" || it.startsWith("pt-") }
-private fun isBrazilian(language: String, title: String) =
-    language.lowercase() == "pt-br" || title.contains("bra", ignoreCase = true)
-
-/** Where a subtitle goes in the list: Brazilian Portuguese, then Portuguese, then the rest as they came. */
-fun subtitleRank(language: String, title: String): Int = when {
-    isPortuguese(language) && isBrazilian(language, title) -> 0
-    isPortuguese(language) -> 1
-    else -> 2
-}
-
 
 /**
  * The picture-in-picture window's shape, as the video's (pixel aspect included), held inside

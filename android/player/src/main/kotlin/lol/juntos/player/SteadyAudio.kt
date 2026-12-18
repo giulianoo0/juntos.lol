@@ -1,6 +1,7 @@
 package lol.juntos.player
 
 import android.media.audiofx.DynamicsProcessing
+import android.os.Build
 import android.util.Log
 
 /**
@@ -18,7 +19,7 @@ internal class SteadyAudio {
     /** Whether it is on for [audioSession]: an effect the device refuses leaves the sound as it was. */
     fun set(audioSession: Int, on: Boolean): Boolean {
         if (!on || audioSession != session) release()
-        if (!on || audioSession == 0) return false
+        if (!on || audioSession == 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
         if (effect != null) return true
         effect = runCatching {
             val config = DynamicsProcessing.Config.Builder(

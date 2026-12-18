@@ -103,6 +103,18 @@ class SocketSyncSessionTest {
     }
 
     @Test
+    fun `a TV joins by its token in the URL and says only its name, the cast's ticket and the tv client`() {
+        session(SessionRequest("ROOM1", "Ana", ticket = "cast", device = "dev1", tvToken = "tok en"))
+        val hello = frame("hello")
+        assertEquals("tv", hello.text("client"))
+        assertEquals("cast", hello.text("ticket"))
+        assertEquals("Ana", hello.text("nickname"))
+        assertNull("a TV's device and face come from its token", hello["device"])
+        assertNull(hello["features"])
+        assertEquals("tok en", server.takeRequest(5, TimeUnit.SECONDS)!!.requestUrl!!.queryParameter("tv"))
+    }
+
+    @Test
     fun `a welcome seats the member with the room's state and chat`() {
         val seated = await(seated()) { it.memberId == "m1" }
         assertTrue(seated.isController)

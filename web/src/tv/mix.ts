@@ -20,7 +20,11 @@ const clamp = (value: number) => Math.min(1, Math.max(0, Number.isFinite(value) 
  */
 export function ownerMemberId(members: { id: string; accountId?: number; tv?: boolean }[], accountId: number): string | null {
   const mine = members.filter((member) => member.accountId === accountId)
-  return (mine.find((member) => member.tv) ?? mine[0])?.id ?? null
+  const found = (mine.find((member) => member.tv) ?? mine[0])?.id
+  if (found) return found
+  // A private account's number never goes out: then the one seat marked tv is it.
+  const marked = members.filter((member) => member.tv)
+  return marked.length === 1 ? marked[0].id : null
 }
 
 export function memberVolumes(mix: Mix, memberIds: string[], ownerId: string | null): Record<string, number> {

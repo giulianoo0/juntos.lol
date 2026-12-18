@@ -15,6 +15,11 @@ describe('ownerMemberId', () => {
     expect(ownerMemberId([{ id: 'm1' }, { id: 'm3', accountId: 9 }], 9)).toBe('m3')
   })
 
+  it('conta privada (sem número) é a única pessoa marcada com tv', () => {
+    expect(ownerMemberId([{ id: 'm1', tv: true }, { id: 'm2' }], 9)).toBe('m1')
+    expect(ownerMemberId([{ id: 'm1', tv: true }, { id: 'm2', tv: true }], 9)).toBeNull()
+  })
+
   it('a conta fora da sala não tem dono', () => {
     expect(ownerMemberId([{ id: 'm1', accountId: 7 }], 9)).toBeNull()
   })
